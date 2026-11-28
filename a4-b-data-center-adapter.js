@@ -157,6 +157,25 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       WHERE selected.team_id=? AND selected.side='home' AND selected.match_date < substr(?,1,10)
         AND m.kickoff < ? AND upper(m.status) IN ('FT','AET','PEN','COMPLETED','FINISHED','FULL TIME')
         AND m.home_goals IS NOT NULL AND m.away_goals IS NOT NULL
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR EXISTS (
+            SELECT 1 FROM mam_verified_history_matches proof
+            WHERE proof.provider=m.source AND proof.provider_fixture_id=m.fixture_id
+              AND proof.verified=1 AND proof.status='completed'
+              AND julianday(proof.kickoff)=julianday(m.kickoff)
+              AND proof.home_team_id=h.team_id AND proof.away_team_id=a.team_id
+              AND proof.home_score=m.home_goals AND proof.away_score=m.away_goals
+          )
+        )
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR NOT EXISTS (
+            SELECT 1 FROM mam_verified_history_matches direct
+            WHERE direct.provider=m.source AND direct.provider_fixture_id=m.fixture_id
+              AND direct.team_id=selected.team_id AND direct.verified=1 AND direct.status='completed'
+          )
+        )
       UNION
       SELECT DISTINCT m.source, m.fixture_id, m.league_id, m.kickoff, m.status,
              m.home_goals, m.away_goals, m.statistics_json, m.raw_json,
@@ -170,6 +189,25 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       WHERE selected.team_id=? AND selected.side='away' AND selected.match_date < substr(?,1,10)
         AND m.kickoff < ? AND upper(m.status) IN ('FT','AET','PEN','COMPLETED','FINISHED','FULL TIME')
         AND m.home_goals IS NOT NULL AND m.away_goals IS NOT NULL
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR EXISTS (
+            SELECT 1 FROM mam_verified_history_matches proof
+            WHERE proof.provider=m.source AND proof.provider_fixture_id=m.fixture_id
+              AND proof.verified=1 AND proof.status='completed'
+              AND julianday(proof.kickoff)=julianday(m.kickoff)
+              AND proof.home_team_id=h.team_id AND proof.away_team_id=a.team_id
+              AND proof.home_score=m.home_goals AND proof.away_score=m.away_goals
+          )
+        )
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR NOT EXISTS (
+            SELECT 1 FROM mam_verified_history_matches direct
+            WHERE direct.provider=m.source AND direct.provider_fixture_id=m.fixture_id
+              AND direct.team_id=selected.team_id AND direct.verified=1 AND direct.status='completed'
+          )
+        )
       UNION
       SELECT v.provider, v.provider_fixture_id, v.competition_id, v.kickoff, v.status,
              v.home_score, v.away_score, NULL, NULL, v.home_team_id, v.away_team_id,
@@ -384,6 +422,36 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
   async function prepareFromD1Upcoming() {
     resetD1Metrics();
     const generatedAt = now();
+    const linkCandidates = await row("SELECT 1 AS present FROM sqlite_master WHERE type='view' AND name='mam_verified_history_link_candidates'");
+    let linksChanged = false;
+    if (linkCandidates) {
+      // Reconcile before the watermark shortcut so newly verified or corrected links are materialized.
+      const results = await DB.batch([
+        DB.prepare(`DELETE FROM mam_team_match_links AS stored
+WHERE stored.verification_source='mam_verified_history_matches'
+AND NOT EXISTS (
+  SELECT 1 FROM mam_verified_history_link_candidates candidate
+  WHERE candidate.provider=stored.provider AND candidate.provider_fixture_id=stored.provider_fixture_id
+    AND candidate.side=stored.side
+)`),
+        DB.prepare(`INSERT INTO mam_team_match_links
+  (provider,provider_fixture_id,side,match_date,team_id,provider_team_id,raw_team_name,verified_at,verification_source,approved_by)
+SELECT provider,provider_fixture_id,side,match_date,team_id,provider_team_id,raw_team_name,verified_at,verification_source,approved_by
+FROM mam_verified_history_link_candidates
+WHERE 1
+ON CONFLICT(provider,provider_fixture_id,side) DO UPDATE SET
+  match_date=excluded.match_date, team_id=excluded.team_id, provider_team_id=excluded.provider_team_id,
+  raw_team_name=excluded.raw_team_name, verified_at=excluded.verified_at
+WHERE mam_team_match_links.verification_source=excluded.verification_source AND (
+  mam_team_match_links.match_date IS NOT excluded.match_date OR mam_team_match_links.team_id IS NOT excluded.team_id
+  OR mam_team_match_links.provider_team_id IS NOT excluded.provider_team_id
+  OR mam_team_match_links.raw_team_name IS NOT excluded.raw_team_name
+  OR mam_team_match_links.verified_at IS NOT excluded.verified_at
+)`)
+      ]);
+      for (const result of results) recordD1Meta(result?.meta);
+      linksChanged = results.some(result => Number(result?.meta?.changes || 0) > 0);
+    }
     const hasFixtureStaging = await row("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='mam_b_fixture_staging'");
     const stagingWatermark = hasFixtureStaging
       ? await row("SELECT MAX(verified_at) AS updated_at FROM mam_b_fixture_staging WHERE verified=1 AND status='scheduled'")
@@ -397,10 +465,20 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       row("SELECT MAX(verified_at) AS updated_at FROM mam_team_provider_ids WHERE verified=1"),
       Promise.resolve(stagingWatermark)
     ]);
+    if (linkCandidates) {
+      const [historyVersion, statisticsVersion] = await Promise.all([
+        row("SELECT MAX(verified_at) AS updated_at, COUNT(*) AS count FROM mam_verified_history_matches"),
+        (await hasVerifiedStatisticsTable())
+          ? row("SELECT MAX(verified_at) AS updated_at, COUNT(*) AS count FROM mam_verified_history_statistics") : null
+      ]);
+      for (const version of [historyVersion, statisticsVersion]) {
+        sourceRows.push({ updated_at: `${version?.updated_at || ""}:${version?.count || 0}` });
+      }
+    }
     const sourceWatermark = sourceRows.map(item => item?.updated_at || "").join("|");
     const activeManifest = await row(`SELECT g.manifest_json FROM mam_b_active_generation a
       JOIN mam_b_generations g ON g.generation_id=a.generation_id WHERE a.singleton=1`);
-    if (safeJson(activeManifest?.manifest_json)?.sourceWatermark === sourceWatermark) {
+    if (!linksChanged && safeJson(activeManifest?.manifest_json)?.sourceWatermark === sourceWatermark) {
       return { noOp: true, reason: "source_watermark_unchanged", fixtureCount: 0, sourceWatermark,
         d1Metrics: d1MetricsSnapshot() };
     }
