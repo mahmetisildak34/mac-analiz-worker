@@ -18,6 +18,26 @@ async function isDataCenterEnabled(env) {
   }
 }
 
+// ESPN event snapshots identify both sides and carry an explicit kickoff offset.
+function espnScheduledFixture(item, raw) {
+  if (String(item.source).toLowerCase() !== "espn" || !raw.id ||
+      !String(item.fixture_id).endsWith(`-${raw.id}`) ||
+      raw.competitions?.length !== 1) return null;
+  const competition = raw.competitions[0];
+  const kickoff = competition.date;
+  if (String(competition.id) !== String(raw.id) ||
+      typeof kickoff !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(kickoff) ||
+      !Number.isFinite(Date.parse(kickoff)) || Date.parse(raw.date) !== Date.parse(kickoff) ||
+      competition.competitors?.length !== 2) return null;
+  const home = competition.competitors.find(team => team.homeAway === "home")?.team;
+  const away = competition.competitors.find(team => team.homeAway === "away")?.team;
+  if (!home?.id || !away?.id || !home.displayName || !away.displayName) return null;
+  const storedIds = [String(item.home_team_id), String(item.away_team_id)];
+  const homeId = String(home.id), awayId = String(away.id);
+  if (homeId === awayId || !storedIds.includes(homeId) || !storedIds.includes(awayId)) return null;
+  return { kickoff, home, away };
+}
+
 function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toISOString() }) {
   if (!DB || !core || typeof core.prepareDataCenter !== "function" ||
       typeof core.publishDataCenter !== "function" || typeof identityApi?.resolveIdentity !== "function") {
@@ -399,15 +419,16 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
     ]);
     const archiveFixtures = upcoming.map(item => {
       const raw = safeJson(item.raw_json) || {};
+      const espn = espnScheduledFixture(item, raw);
       const home = raw.teams?.home || raw.home || {};
       const away = raw.teams?.away || raw.away || {};
       const countryCode = /^[A-Za-z]{2}$/.test(String(item.country || "")) ? String(item.country).toUpperCase() : "";
       return { provider: String(item.source), providerFixtureId: String(item.fixture_id),
-        competitionId: String(item.league_id), kickoff: item.kickoff, status: "scheduled",
-        home: { provider: String(item.source), providerTeamId: item.home_team_id ?? home.id ?? null,
-          name: item.home_team || home.name || "", countryCode },
-        away: { provider: String(item.source), providerTeamId: item.away_team_id ?? away.id ?? null,
-          name: item.away_team || away.name || "", countryCode } };
+        competitionId: String(item.league_id), kickoff: espn?.kickoff ?? item.kickoff, status: "scheduled",
+        home: { provider: String(item.source), providerTeamId: espn?.home.id ?? item.home_team_id ?? home.id ?? null,
+          name: espn?.home.displayName || item.home_team || home.name || "", countryCode },
+        away: { provider: String(item.source), providerTeamId: espn?.away.id ?? item.away_team_id ?? away.id ?? null,
+          name: espn?.away.displayName || item.away_team || away.name || "", countryCode } };
     }).filter(item => item.provider && item.providerFixtureId && item.competitionId && item.kickoff);
     const stagedFixtures = stagedUpcoming.map(item => ({
       provider: String(item.provider), providerFixtureId: String(item.provider_fixture_id),
@@ -421,7 +442,10 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
     const keyOf = fixture => `${fixture.provider.toLowerCase()}:${fixture.providerFixtureId}`;
     for (const fixture of archiveFixtures) fixturesByKey.set(keyOf(fixture), fixture);
     for (const fixture of stagedFixtures) if (!fixturesByKey.has(keyOf(fixture))) fixturesByKey.set(keyOf(fixture), fixture);
-    const fixtures = [...fixturesByKey.values()];
+    const fixtures = [...fixturesByKey.values()].filter(fixture => {
+      const kickoff = Date.parse(fixture.kickoff);
+      return kickoff >= Date.parse(generatedAt) && kickoff <= Date.parse(upcomingUntil);
+    });
     const competitions = [...new Set(fixtures.map(item => item.competitionId))].sort();
     if (!competitions.length) return { noOp: true, reason: "no_upcoming_A_snapshot", fixtureCount: 0, sourceWatermark,
       d1Metrics: d1MetricsSnapshot(), archiveFixtureCount: 0, stagedFixtureCount: 0 };
