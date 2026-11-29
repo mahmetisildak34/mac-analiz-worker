@@ -130,6 +130,9 @@ jobs:
       - name: Run ESPN archive existing-date skip regression test
         run: node tests/espn-archive-existing-date-skip.test.mjs
 
+      - name: Run verified history repair regression test
+        run: node --test tests/verified-history-repair.test.mjs
+
       - name: Run team-name alias regression test
         run: node tests/team-name-aliases.test.mjs
 

@@ -472,6 +472,12 @@ test("daily B preparation reads an upcoming A fixture without provider calls and
     const second = await layer.prepareFromD1Upcoming();
     assert.equal(second.noOp, true);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM mam_b_generations").get().n, 1);
+    db.prepare("UPDATE mam_team_match_links SET verified_at=? WHERE provider_fixture_id = (SELECT MIN(provider_fixture_id) FROM mam_team_match_links)")
+      .run("2026-11-26T21:03:00.000Z");
+    const refreshed = await layer.prepareFromD1Upcoming();
+    assert.notEqual(refreshed.reason, "source_watermark_unchanged");
+    assert.equal((await layer.prepareFromD1Upcoming()).noOp, true);
+
   } finally { db.close(); }
 });
 
