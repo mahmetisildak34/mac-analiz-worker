@@ -1304,6 +1304,76 @@ async function releaseD1Lease(env, leaseKey, ownerToken) {
   }
 }
 
+async function readTffFixtureHtml(response) {
+  const contentType = response.headers.get("content-type") || "";
+  if (!/charset\s*=\s*["']?(?:windows-1254|iso-8859-9)\b/i.test(contentType)) {
+    return response.text();
+  }
+
+  // Workers only guarantees the UTF-8 TextDecoder. TFF still serves Turkish
+  // HTML using Windows-1254, which differs from Latin-1 at six letters.
+  const turkish = { 0xd0: "Ğ", 0xdd: "İ", 0xde: "Ş", 0xf0: "ğ", 0xfd: "ı", 0xfe: "ş" };
+  const punctuation = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008d\u008e\u008f\u0090‘’“”•–—˜™š›œ\u009d\u009eŸ";
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const chunks = [];
+  for (let start = 0; start < bytes.length; start += 8192) {
+    const codes = Uint16Array.from(bytes.subarray(start, start + 8192), byte =>
+      turkish[byte]?.charCodeAt(0) ??
+      (byte >= 0x80 && byte <= 0x9f ? punctuation.charCodeAt(byte - 0x80) : byte)
+    );
+    chunks.push(String.fromCharCode(...codes));
+  }
+  return chunks.join("");
+}
+
+const TFF_FIRST_LEAGUE_SNAPSHOT = "tff:first-league:fixtures:v1";
+const TFF_FIRST_LEAGUE_URL = "https://www.tff.org/Default.aspx?pageID=142";
+
+async function fetchTffFirstLeagueWeek(round) {
+  const response = await fetch(TFF_FIRST_LEAGUE_URL + (round ? "&hafta=" + round : ""), {
+    headers: { Accept: "text/html" }
+  });
+  if (!response.ok) throw new Error("TFF 1. Lig HTTP " + response.status);
+  const html = await readTffFixtureHtml(response);
+  const activeRound = Number(html.match(/class=haftaNoActive><a href=Default\.aspx\?pageID=142&hafta=(\d+)#mac/i)?.[1]);
+  if (!activeRound || (round && round !== activeRound)) throw new Error("TFF 1. Lig hafta doğrulanamadı");
+  const fixtures = [];
+  for (const [row] of html.matchAll(/<tr\b[^>]*class="haftaninMaclariTr"[^>]*>[\s\S]*?<\/tr>/gi)) {
+    const field = name => row.match(new RegExp('id="[^"]+_' + name + '">([^<]*)<', "i"))?.[1]?.trim() || "";
+    const date = field("lblTarih").match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+    const time = field("lblSaat");
+    if (!date || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) continue;
+    const kickoff = date[3] + "-" + date[2] + "-" + date[1] + "T" + time + ":00+03:00";
+    const id = row.match(/\bmacId=(\d+)/i)?.[1];
+    const teamName = value => value.replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+      .replace(/&amp;/g, "&").replace(/&nbsp;/g, " ").replace(/\s+A\.Ş\.$/i, "").trim();
+    const home = teamName(field("Label4")), away = teamName(field("Label1"));
+    if (!id || !home || !away || (home + away).includes("\uFFFD")) {
+      throw new Error("TFF 1. Lig fikstür kimliği veya takım adı doğrulanamadı");
+    }
+    fixtures.push({
+      fixture: { id: "tff-match-" + id, date: kickoff, status: { short: "NS", elapsed: null } },
+      league: { id: 204, name: "Trendyol 1. Lig", country: "Türkiye", round: activeRound + ". Hafta" },
+      teams: { home: { id: null, name: home }, away: { id: null, name: away } },
+      goals: { home: null, away: null },
+      source: "TFF"
+    });
+  }
+  return { round: activeRound, fixtures };
+}
+
+async function syncTffFirstLeague(kv, scheduledAt) {
+  const current = await fetchTffFirstLeagueWeek();
+  if (!current.fixtures.length) throw new Error("TFF 1. Lig güncel hafta fikstürü boş");
+  const adjacent = [current.round - 1, current.round + 1].filter(round => round >= 1 && round <= 38);
+  const weeks = [current, ...await Promise.all(adjacent.map(fetchTffFirstLeagueWeek))];
+  const byId = new Map(weeks.flatMap(week => week.fixtures).map(match => [match.fixture.id, match]));
+  const fixtures = [...byId.values()].sort((a, b) => Date.parse(a.fixture.date) - Date.parse(b.fixture.date));
+  await kv.put(TFF_FIRST_LEAGUE_SNAPSHOT, JSON.stringify({
+    source: "TFF", updatedAt: scheduledAt.toISOString(), fixtures
+  }), { expirationTtl: 7 * 24 * 60 * 60 });
+}
+
 export default {
   // Daily TFF fixture sync: one KV write per run, keeping free-tier writes low.
   async scheduled(event, env, ctx) {
@@ -1340,7 +1410,7 @@ export default {
     }
     // Single 15-minute cron trigger avoids account-wide trigger limits. Keep daily
     // maintenance on the 03:00 UTC quarter-hour invocation.
-    const scheduledAt = new Date();
+    const scheduledAt = new Date(event?.scheduledTime ?? Date.now());
     const isDailySync = scheduledAt.getUTCHours() === 3 && scheduledAt.getUTCMinutes() === 0;
     const isHourlySync = !isDailySync;
     if (env.DB) {
@@ -1409,7 +1479,12 @@ export default {
       }
     }
     if (isHourlySync || !env.MAM_KV) return;
-    const now = new Date();
+    try {
+      await syncTffFirstLeague(env.MAM_KV, scheduledAt);
+    } catch (error) {
+      console.warn("TFF 1. Lig snapshot retained:", String(error?.message || error));
+    }
+    const now = scheduledAt;
     const fixtures = [];
     const seen = new Set();
     const decode = value => String(value || "")
@@ -1447,7 +1522,7 @@ export default {
             headers: { "Accept": "text/html", "User-Agent": "Mozilla/5.0 MaçAnalizMerkezi/1.0" }
           });
           if (!response.ok) throw new Error("TFF hafta " + round + " HTTP " + response.status);
-          const html = await response.text();
+          const html = await readTffFixtureHtml(response);
           const text = decode(html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
             .replace(/<[^>]+>/g, " ").replace(/\s+/g, " "));
           const re = /(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}:\d{2})\s+(.+?)\s+-\s+(.+?)(?=\s+Detaylar|\s+\d{2}\.\d{2}\.\d{4}|$)/g;
@@ -1455,6 +1530,7 @@ export default {
           while ((match = re.exec(text)) !== null) {
             const [, day, month, year, time, homeRaw, awayRaw] = match;
             const home = cleanTeam(homeRaw), away = cleanTeam(awayRaw);
+            if ((home + away).includes("\uFFFD")) throw new Error("TFF hafta " + round + " takım adı kodlaması doğrulanamadı");
             if (!home || !away || home.length > 70 || away.length > 70) continue;
             const iso = year + "-" + month + "-" + day + "T" + time + ":00+03:00";
             const timestamp = Date.parse(iso);
@@ -1642,7 +1718,7 @@ export default {
       // Writes and all other private routes still require a signed-in session.
       const publicArchiveRead = request.method === "GET" &&
         (path === "archive/d1-status" || path === "archive/sync-status" || path === "archive/matches" || path === "archive/upcoming" || path === "archive/priority-league-status" || path === "archive/quality-check" || path === "archive/live" ||
-         path === "data-center/fixture-bundle" || isESPN || isFixtureDownload || isSportScore);
+         path === "first-league/fixtures" || path === "data-center/fixture-bundle" || isESPN || isFixtureDownload || isSportScore);
       if (!publicArchiveRead) {
         const sessionToken = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || "";
         if (!(await verifySessionToken(sessionToken, env.SESSION_SECRET))) {
@@ -2711,13 +2787,14 @@ export default {
           status: 503, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
         });
       }
-      if (path === "superlig/fixtures") {
+      if ((path === "superlig/fixtures" || path === "first-league/fixtures") && request.method === "GET") {
         if (!env.MAM_KV) {
           return new Response(JSON.stringify({ error: "MAM_KV KV binding is missing" }), {
             status: 503, headers: { ...cors, "Content-Type": "application/json" }
           });
         }
-        const snapshot = await env.MAM_KV.get("superlig:fixtures:2026-27", "json");
+        const snapshotKey = path === "first-league/fixtures" ? TFF_FIRST_LEAGUE_SNAPSHOT : "superlig:fixtures:2026-27";
+        const snapshot = await env.MAM_KV.get(snapshotKey, "json");
         if (!snapshot || !Array.isArray(snapshot.fixtures)) {
           return new Response(JSON.stringify({ error: "TFF fikstür senkronizasyonu henüz çalışmadı" }), {
             status: 503, headers: { ...cors, "Content-Type": "application/json" }
