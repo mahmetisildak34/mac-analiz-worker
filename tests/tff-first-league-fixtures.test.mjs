@@ -37,8 +37,15 @@ test("daily TFF sync serves decoded First League fixtures separately from Süper
     });
   });
 
+  const request = new Request("https://local.test/api/first-league/fixtures");
+  const cold = await worker.fetch(request, env);
+  assert.equal(cold.status, 200);
+  assert.equal((await cold.json()).fixtures.length, 1);
+  assert.equal(snapshots.size, 0);
+  assert.deepEqual(calls.splice(0), [16]);
+
   await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.parse("2026-11-29T03:00:00Z") }, env);
-  const response = await worker.fetch(new Request("https://local.test/api/first-league/fixtures"), env);
+  const response = await worker.fetch(request, env);
   assert.equal(response.status, 200);
   const { fixtures } = await response.json();
   assert.deepEqual(calls, [16, 15, 17]);

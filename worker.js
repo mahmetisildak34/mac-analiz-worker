@@ -2787,20 +2787,31 @@ export default {
           status: 503, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }
         });
       }
-      if ((path === "superlig/fixtures" || path === "first-league/fixtures") && request.method === "GET") {
+      if (path === "superlig/fixtures") {
         if (!env.MAM_KV) {
           return new Response(JSON.stringify({ error: "MAM_KV KV binding is missing" }), {
             status: 503, headers: { ...cors, "Content-Type": "application/json" }
           });
         }
-        const snapshotKey = path === "first-league/fixtures" ? TFF_FIRST_LEAGUE_SNAPSHOT : "superlig:fixtures:2026-27";
-        const snapshot = await env.MAM_KV.get(snapshotKey, "json");
+        const snapshot = await env.MAM_KV.get("superlig:fixtures:2026-27", "json");
         if (!snapshot || !Array.isArray(snapshot.fixtures)) {
           return new Response(JSON.stringify({ error: "TFF fikstür senkronizasyonu henüz çalışmadı" }), {
             status: 503, headers: { ...cors, "Content-Type": "application/json" }
           });
         }
         return new Response(JSON.stringify(snapshot), {
+          status: 200, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" }
+        });
+      }
+
+      if (path === "first-league/fixtures") {
+        const snapshot = await env.MAM_KV?.get(TFF_FIRST_LEAGUE_SNAPSHOT, "json");
+        // The initial deployment may precede the first daily refresh.
+        // Keep this read path independent of archive writes and scheduled jobs.
+        const fixtures = Array.isArray(snapshot?.fixtures)
+          ? snapshot.fixtures
+          : (await fetchTffFirstLeagueWeek()).fixtures;
+        return new Response(JSON.stringify({ source: "TFF", fixtures }), {
           status: 200, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" }
         });
       }
