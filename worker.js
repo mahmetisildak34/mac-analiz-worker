@@ -28,6 +28,96 @@ async function verifySessionToken(token, secret) {
   return crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(payload));
 }
 
+const VERIFY_FINAL_LEAGUE_SLUGS = Object.freeze({
+  "1":"fifa.world", "2":"uefa.champions", "3":"uefa.europa", "4":"uefa.euro", "5":"uefa.nations",
+  "39":"eng.1", "40":"eng.2", "61":"fra.1", "78":"ger.1", "88":"ned.1", "94":"por.1",
+  "135":"ita.1", "140":"esp.1", "203":"tur.1", "204":"tur.2", "848":"uefa.europa.conf"
+});
+const VERIFY_FINAL_SOURCES = new Set(["ESPN", "API-FOOTBALL", "FOOTBALL-DATA", "SPORTSCORE", "TFF", "APP"]);
+const completedArchiveStatus = value => ["FT","AET","PEN","AWD","WO","FINISHED","COMPLETED"].includes(String(value || "").toUpperCase());
+const verifiedNameKey = value => bIdentity.canonicalKey(value);
+async function verifyArchiveFinal(env, body, cors) {
+  const headers = { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+  if (!env.DB) return new Response(JSON.stringify({ error: "D1 binding DB is missing" }), { status: 503, headers });
+  const leagueId = String(body?.leagueId || "").trim();
+  const source = String(body?.source || "").trim().toUpperCase();
+  const fixtureId = String(body?.fixtureId || "").trim();
+  if (!Object.hasOwn(VERIFY_FINAL_LEAGUE_SLUGS, leagueId) || !VERIFY_FINAL_SOURCES.has(source) ||
+      !fixtureId || fixtureId.length > 120 || !/^[a-zA-Z0-9._:-]+$/.test(fixtureId)) {
+    return new Response(JSON.stringify({ error: "Invalid match reference" }), { status: 400, headers });
+  }
+  const slug = VERIFY_FINAL_LEAGUE_SLUGS[leagueId];
+  const urlDay = value => {
+    const stamp = Date.parse(value || "");
+    return Number.isFinite(stamp) ? new Date(stamp).toISOString().slice(0, 10).replace(/-/g, "") : "";
+  };
+  try {
+    const row = await env.DB.prepare(`SELECT source,fixture_id,league_id,kickoff,status,home_team,away_team,home_goals,away_goals
+      FROM matches WHERE UPPER(source)=? AND fixture_id=? AND league_id=? LIMIT 1`).bind(source, fixtureId, leagueId).first();
+    if (!row) return new Response(JSON.stringify({ ok: true, verified: false, reason: "archive_reference_not_found" }), { status: 200, headers });
+    const priorCorrection = await env.DB.prepare("SELECT new_home_goals,new_away_goals,evidence_json FROM mam_archive_corrections WHERE source=? AND fixture_id=? LIMIT 1").bind(row.source, fixtureId).first();
+    if (priorCorrection) return new Response(JSON.stringify({ ok: true, verified: true, cached: true, source: "ESPN", score: [priorCorrection.new_home_goals, priorCorrection.new_away_goals] }), { status: 200, headers });
+    const names = [verifiedNameKey(row.home_team), verifiedNameKey(row.away_team)];
+    const day = urlDay(row.kickoff);
+    if (!day || names.some(name => !name)) return new Response(JSON.stringify({ ok: true, verified: false, reason: "ambiguous_archive_identity" }), { status: 200, headers });
+    const now = new Date().toISOString();
+    const utcDay = now.slice(0, 10);
+    await env.DB.prepare("INSERT OR IGNORE INTO mam_archive_verify_quota(day,used) VALUES(?,0)").bind(utcDay).run();
+    const budget = await env.DB.prepare("UPDATE mam_archive_verify_quota SET used=used+1 WHERE day=? AND used<50 RETURNING used").bind(utcDay).first();
+    if (!budget) return new Response(JSON.stringify({ error: "Daily verification budget exhausted" }), { status: 429, headers });
+    const utcDays = [day];
+    for (const offset of [-1, 1]) {
+      const stamp = Date.parse(String(row.kickoff).slice(0, 10) + "T00:00:00Z") + offset * 86400000;
+      const candidate = new Date(stamp).toISOString().slice(0, 10).replace(/-/g, "");
+      if (!utcDays.includes(candidate)) utcDays.push(candidate);
+    }
+    const events = [];
+    for (const date of utcDays) {
+      const response = await fetch(ESPN_BASE + "/" + slug + "/scoreboard?dates=" + date, {
+        headers: { "User-Agent": "MAM-archive-final-verification/1.0" },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!response.ok) continue;
+      const data = await response.json();
+      events.push(...(Array.isArray(data?.events) ? data.events : []));
+    }
+    const matches = events.flatMap(event => {
+      const competition = event?.competitions?.[0];
+      const competitors = competition?.competitors || [];
+      const home = competitors.find(team => team.homeAway === "home");
+      const away = competitors.find(team => team.homeAway === "away");
+      const eventDay = urlDay(event?.date || competition?.date);
+      const pair = [verifiedNameKey(home?.team?.displayName || home?.team?.name), verifiedNameKey(away?.team?.displayName || away?.team?.name)];
+      const homeGoals = Number(home?.score), awayGoals = Number(away?.score);
+      const complete = event?.status?.type?.completed === true || competition?.status?.type?.completed === true;
+      if (eventDay && Math.abs(Date.parse(eventDay.slice(0,4)+"-"+eventDay.slice(4,6)+"-"+eventDay.slice(6)+"T00:00:00Z") - Date.parse(String(row.kickoff).slice(0,10)+"T00:00:00Z")) <= 86400000 &&
+          pair[0] === names[0] && pair[1] === names[1] && complete && Number.isSafeInteger(homeGoals) && homeGoals >= 0 && Number.isSafeInteger(awayGoals) && awayGoals >= 0) {
+        return [{ eventId: String(event.id || ""), homeGoals, awayGoals, eventDate: event.date || competition?.date || "", completed: true }];
+      }
+      return [];
+    });
+    if (matches.length !== 1 || !matches[0].eventId) return new Response(JSON.stringify({ ok: true, verified: false, reason: matches.length ? "ambiguous_provider_match" : "no_completed_provider_match" }), { status: 200, headers });
+    const final = matches[0];
+    const oldStatus = String(row.status || "");
+    const oldHome = row.home_goals == null ? null : Number(row.home_goals);
+    const oldAway = row.away_goals == null ? null : Number(row.away_goals);
+    const audit = JSON.stringify({ provider: "ESPN", eventId: final.eventId, eventDate: final.eventDate, completed: final.completed, canonicalTeams: names });
+    const update = env.DB.prepare(`UPDATE matches SET status='FT',home_goals=?,away_goals=?,updated_at=CURRENT_TIMESTAMP
+      WHERE source=? AND fixture_id=? AND league_id=? AND status IS ? AND home_goals IS ? AND away_goals IS ?`)
+      .bind(final.homeGoals, final.awayGoals, row.source, fixtureId, leagueId, row.status, row.home_goals, row.away_goals);
+    const record = env.DB.prepare(`INSERT INTO mam_archive_corrections
+      (source,fixture_id,league_id,old_status,old_home_goals,old_away_goals,new_status,new_home_goals,new_away_goals,evidence_json,verified_at)
+      SELECT ?,?,?,?,?,?,'FT',?,?,?,? WHERE changes()=1`)
+      .bind(row.source, fixtureId, leagueId, oldStatus, oldHome, oldAway, final.homeGoals, final.awayGoals, audit, now);
+    await env.DB.batch([update, record]);
+    return new Response(JSON.stringify({ ok: true, verified: true, source: "ESPN", eventId: final.eventId, score: [final.homeGoals, final.awayGoals] }), { status: 200, headers });
+  } catch (error) {
+    const detail = String(error?.message || error);
+    const missingTable = /no such table/i.test(detail);
+    return new Response(JSON.stringify({ error: missingTable ? "Add-only verification migration is required" : "Provider verification failed", retryable: !missingTable && /timeout|temporar|network/i.test(detail) }), { status: missingTable ? 503 : 502, headers });
+  }
+}
+
 async function createSessionToken(secret) {
   const payload = btoa(JSON.stringify({ v: 1, exp: Date.now() + 90 * 24 * 60 * 60 * 1000 }))
     .replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -66,8 +156,18 @@ const TEAM_NAME_ALIASES = Object.freeze({
   "borac":"borac-banja-luka"
 });
 
+function canonicalArchiveSource(value) {
+  const key = String(value || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+  const allowed = {
+    "espn": "ESPN", "api-football": "API-FOOTBALL", "apifootball": "API-FOOTBALL",
+    "football-data": "FOOTBALL-DATA", "football-data-org": "FOOTBALL-DATA",
+    "sportscore": "SPORTSCORE", "tff": "TFF"
+  };
+  return allowed[key] || "APP";
+}
 function normalizeTeamName(value) {
-  const normalized = String(value || "").toLowerCase()
+  const repaired = bIdentity.repairMojibake(value);
+  const normalized = String(repaired || "").toLowerCase()
     .replace(/[ıİ]/g, "i").replace(/[şŞ]/g, "s").replace(/[ğĞ]/g, "g")
     .replace(/[çÇ]/g, "c").replace(/[öÖ]/g, "o").replace(/[üÜ]/g, "u")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
@@ -448,7 +548,7 @@ async function ensureArchiveIndexes(env) {
 // Historical matches are served read-only from existing KV data and the app's CSV/ESPN fallbacks.
 
 
-async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, maxRequests = 40) {
+async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, maxRequests = 40, scheduledAt = null) {
   if (!env.DB || !env.MAM_KV) return { saved: 0, failed: 0, complete: false, reason: "DB or MAM_KV binding missing" };
 
   // Adaptive archive speed: only the hourly backfill is adjusted. Start moderate,
@@ -668,41 +768,26 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
   const scoreboardBudget = effectiveMaxRequests <= 10 ? 10 : (archiveBackfillActive ? 32 : (largeStatisticsBacklog ? 24 : 32));
   const summaryBatchLimit = Math.min(summaryBudget, summaryQueue.length);
   const scoreboardBatchLimit = Math.min(effectiveMaxRequests, scoreboardBudget);
-  batch = state.jobs.slice(state.cursor, state.cursor + Math.max(1, scoreboardBatchLimit));
+  // Recent boards rotate separately from the historical cursor. Include
+  // yesterday for late finishes and provider date boundaries.
+  const activeIds = new Set(["203","204","39","40","140","78","135","61","88","94","2","3","848","1","4","5"]);
+  const activeLeagues = leagues.filter(([id]) => activeIds.has(id));
+  const refreshSize = 4;
+  const firstLeague = scheduledAt ? Math.floor(scheduledAt.getTime() / 300000) * refreshSize % activeLeagues.length : 0;
+  const boardDay = timestamp => new Date(timestamp).toISOString().slice(0, 10).replace(/-/g, "");
+  const recentJobs = scheduledAt ? activeLeagues.slice(firstLeague, firstLeague + refreshSize).map(league => ({
+    league, date: boardDay(scheduledAt.getTime() - 86400000) + "-" + boardDay(scheduledAt.getTime()), refresh: true
+  })) : [];
+  batch = state.jobs.slice(state.cursor, state.cursor + Math.max(0, scoreboardBatchLimit - recentJobs.length));
   const queueAfterDiscovery = summaryQueue.length;
 
-  // Skip scoreboard requests for league/date pairs already represented in D1.
-  // This is deliberately additive: the original job batch still advances the
-  // durable cursor, while only dates with no ESPN rows consume provider calls.
-  // Existing rows are never overwritten with empty statistics by this path.
-  let jobsToFetch = batch;
-  let skippedExistingDays = 0;
-  if (batch.length) {
-    const clauses = [];
-    const bindings = [];
-    for (const job of batch) {
-      const leagueId = String(job?.league?.[0] || "");
-      const date = String(job?.date || "");
-      if (!/^\\d{8}$/.test(date) || !leagueId) continue;
-      const isoDate = date.slice(0, 4) + "-" + date.slice(4, 6) + "-" + date.slice(6, 8);
-      const nextDate = new Date(isoDate + "T00:00:00.000Z");
-      nextDate.setUTCDate(nextDate.getUTCDate() + 1);
-      clauses.push("(league_id = ? AND kickoff >= ? AND kickoff < ?)");
-      bindings.push(leagueId, isoDate, nextDate.toISOString());
-    }
-    if (clauses.length) {
-      const existingResult = await env.DB.prepare(
-        "SELECT DISTINCT league_id, substr(kickoff, 1, 10) AS match_day FROM matches WHERE source = 'ESPN' AND (" + clauses.join(" OR ") + ")"
-      ).bind(...bindings).all();
-      const existingDays = new Set((existingResult?.results || []).map(row =>
-        String(row.league_id) + "|" + String(row.match_day || "").replace(/-/g, "")
-      ));
-      jobsToFetch = batch.filter(job =>
-        !existingDays.has(String(job.league?.[0] || "") + "|" + String(job.date || ""))
-      );
-      skippedExistingDays = batch.length - jobsToFetch.length;
-    }
-  }
+  // Reuse the partial-day correction from PR #57. One D1 row does not prove
+  // a scoreboard is complete, and prior scores may need their final status.
+  const jobsToFetch = [...recentJobs, ...batch];
+  const skippedExistingDays = 0;
+  const queueArchiveRetry = job => {
+    if (!job.refresh) retryJobs.push({ ...job, attempts: Number(job.attempts || 0) + 1 });
+  };
 
   let failed = 0;
 
@@ -714,7 +799,8 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
       });
       if (!response.ok) throw new Error("ESPN HTTP " + response.status);
       const payload = await response.json();
-      for (const event of (Array.isArray(payload.events) ? payload.events : [])) {
+      if (!Array.isArray(payload.events)) throw new Error("ESPN scoreboard events missing");
+      for (const event of payload.events) {
         const competition = (event.competitions || [])[0] || {};
         const competitors = competition.competitors || [];
         const home = competitors.find(x => x.homeAway === "home") || {};
@@ -724,17 +810,33 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
         if (!homeName || !awayName || !event.id || !event.date) continue;
         const type = event.status?.type || competition.status?.type || {};
         const stateName = String(type.state || "").toLowerCase();
-        const status = type.completed === true || stateName === "post" ? "FT" : (stateName === "in" || stateName === "live") ? "LIVE" : "NS";
+        const code = String(type.name || "").toUpperCase();
+        const status = ({
+          STATUS_POSTPONED: "PST", STATUS_CANCELED: "CANC", STATUS_CANCELLED: "CANC",
+          STATUS_ABANDONED: "ABD", STATUS_HALFTIME: "HT",
+          STATUS_FINAL_AET: "AET", STATUS_FINAL_PEN: "PEN", STATUS_FINAL_PENS: "PEN"
+        })[code] || (type.completed === true || code === "STATUS_FINAL" ? "FT" :
+          ["in", "live"].includes(stateName) ? "LIVE" : stateName === "pre" ? "NS" : "");
         const fixtureId = "espn-" + slug + "-" + String(event.id);
-        const score = value => value == null || value === "" ? null : (Number.isFinite(Number(value)) ? Number(value) : null);
+        const score = value => {
+          const unwrapped = value && typeof value === "object" ? value.value ?? value.displayValue : value;
+          if (typeof unwrapped !== "number" && !(typeof unwrapped === "string" && /^\d+$/.test(unwrapped))) return null;
+          const number = Number(unwrapped);
+          return Number.isSafeInteger(number) && number >= 0 ? number : null;
+        };
+        const finished = ["FT", "AET", "PEN"].includes(status);
+        const played = finished || status === "LIVE" || status === "HT";
+        const homeGoals = played ? score(home.score) : null;
+        const awayGoals = played ? score(away.score) : null;
+        if (!status || (finished && (homeGoals === null || awayGoals === null))) continue;
         rows.push({
           source: "ESPN", fixtureId,
           leagueId, leagueName, country, kickoff: String(event.date), status,
           homeId: home.team?.id == null ? null : String(home.team.id), homeName,
           awayId: away.team?.id == null ? null : String(away.team.id), awayName,
-          homeGoals: score(home.score), awayGoals: score(away.score), raw: JSON.stringify(event)
+          homeGoals, awayGoals, raw: JSON.stringify(event)
         });
-        if (status === "LIVE" || status === "FT") {
+        if (played) {
           const key = "ESPN:" + fixtureId;
           const queued = summaryQueue.some(item => item.key === key) ||
             deferredSummaryQueue.some(item => item.key === key);
@@ -756,7 +858,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
       // Never discard a historical fixture job after a fixed retry count.
       // Keep failed dates in the tail of the queue so transient ESPN errors,
       // rate limits, and temporary outages are retried by later scheduled runs.
-      retryJobs.push({ ...job, attempts: attempts + 1 });
+      queueArchiveRetry(job);
       console.log("ESPN archive sync failed", slug, job.date, String(error?.message || error), "attempt", attempts + 1);
     }
   };
@@ -766,7 +868,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
     await Promise.all(jobsToFetch.slice(i, i + 4).map(fetchJob));
   }
 
-  const sql = "INSERT INTO matches (source, fixture_id, league_id, league_name, country, kickoff, status, home_team_id, home_team, away_team_id, away_team, home_goals, away_goals, statistics_json, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, fixture_id) DO UPDATE SET league_id=COALESCE(NULLIF(excluded.league_id,''),matches.league_id), league_name=COALESCE(NULLIF(excluded.league_name,''),matches.league_name), country=COALESCE(NULLIF(excluded.country,''),matches.country), kickoff=COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff), status=CASE WHEN matches.status IN ('FT','AET','PEN','FINISHED','COMPLETED') AND excluded.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED') THEN matches.status WHEN matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status IN ('NS','TBD','SCHEDULED') THEN matches.status ELSE excluded.status END, home_team_id=COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id), home_team=COALESCE(NULLIF(excluded.home_team,''),matches.home_team), away_team_id=COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id), away_team=COALESCE(NULLIF(excluded.away_team,''),matches.away_team), home_goals=COALESCE(excluded.home_goals,matches.home_goals), away_goals=COALESCE(excluded.away_goals,matches.away_goals), raw_json=COALESCE(NULLIF(excluded.raw_json,''),matches.raw_json), updated_at=CURRENT_TIMESTAMP WHERE matches.league_id IS NOT excluded.league_id OR matches.league_name IS NOT excluded.league_name OR matches.country IS NOT excluded.country OR matches.kickoff IS NOT excluded.kickoff OR matches.status IS NOT excluded.status OR matches.home_team_id IS NOT excluded.home_team_id OR matches.home_team IS NOT excluded.home_team OR matches.away_team_id IS NOT excluded.away_team_id OR matches.away_team IS NOT excluded.away_team OR matches.home_goals IS NOT excluded.home_goals OR matches.away_goals IS NOT excluded.away_goals";
+  const sql = "INSERT INTO matches (source, fixture_id, league_id, league_name, country, kickoff, status, home_team_id, home_team, away_team_id, away_team, home_goals, away_goals, statistics_json, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, fixture_id) DO UPDATE SET league_id=COALESCE(NULLIF(excluded.league_id,''),matches.league_id), league_name=COALESCE(NULLIF(excluded.league_name,''),matches.league_name), country=COALESCE(NULLIF(excluded.country,''),matches.country), kickoff=COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff), status=CASE WHEN matches.status IN ('FT','AET','PEN','FINISHED','COMPLETED') AND excluded.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED') THEN matches.status WHEN matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status IN ('NS','TBD','SCHEDULED') THEN matches.status ELSE excluded.status END, home_team_id=COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id), home_team=COALESCE(NULLIF(excluded.home_team,''),matches.home_team), away_team_id=COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id), away_team=COALESCE(NULLIF(excluded.away_team,''),matches.away_team), home_goals=COALESCE(excluded.home_goals,matches.home_goals), away_goals=COALESCE(excluded.away_goals,matches.away_goals), raw_json=COALESCE(NULLIF(excluded.raw_json,''),matches.raw_json), updated_at=CURRENT_TIMESTAMP WHERE (matches.status NOT IN ('FT','AET','PEN','AWD','WO','FINISHED','COMPLETED') OR (excluded.status IN ('FT','AET','PEN') AND (matches.home_goals IS NULL OR matches.home_goals = excluded.home_goals) AND (matches.away_goals IS NULL OR matches.away_goals = excluded.away_goals))) AND (excluded.status NOT IN ('NS','TBD','SCHEDULED') OR matches.status NOT IN ('LIVE','1H','2H','HT','ET','P','INT')) AND (matches.league_id IS NOT COALESCE(NULLIF(excluded.league_id,''),matches.league_id) OR matches.league_name IS NOT COALESCE(NULLIF(excluded.league_name,''),matches.league_name) OR matches.country IS NOT COALESCE(NULLIF(excluded.country,''),matches.country) OR matches.kickoff IS NOT COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff) OR matches.status IS NOT excluded.status OR matches.home_team_id IS NOT COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id) OR matches.home_team IS NOT COALESCE(NULLIF(excluded.home_team,''),matches.home_team) OR matches.away_team_id IS NOT COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id) OR matches.away_team IS NOT COALESCE(NULLIF(excluded.away_team,''),matches.away_team) OR matches.home_goals IS NOT COALESCE(excluded.home_goals,matches.home_goals) OR matches.away_goals IS NOT COALESCE(excluded.away_goals,matches.away_goals))";
   let saved = 0;
   let archiveWriteBlocked = false;
   for (let i = 0; i < rows.length; i += 50) {
@@ -779,7 +881,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
       saved += result.reduce((sum, item) => sum + (Number(item?.meta?.changes) || 0), 0);
     } catch (archiveWriteError) {
       archiveWriteBlocked = true;
-      retryJobs.push(...jobsToFetch.map(job => ({ ...job, attempts: Number(job.attempts || 0) + 1 })));
+      jobsToFetch.forEach(queueArchiveRetry);
       console.log("ESPN archive D1 write blocked; preserving scoreboard jobs for retry", String(archiveWriteError?.message || archiveWriteError));
       break;
     }
@@ -1434,7 +1536,7 @@ export default {
       }
 
       try {
-        await syncEspnFixturesToD1(env, 900, 180, isHourlySync ? 32 : 10);
+        await syncEspnFixturesToD1(env, 900, 180, isHourlySync ? 32 : 10, scheduledAt);
       } catch (archiveError) {
         console.log("ESPN archive/summary sync error", String(archiveError?.message || archiveError));
       }
@@ -1499,7 +1601,7 @@ export default {
       .replace(/&scedil;/gi, "ş").replace(/&Scedil;/g, "Ş")
       .replace(/&inodot;/gi, "ı").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
     const cleanTeam = value => {
-      const raw = decode(value).replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".").trim();
+      const raw = decode(value).normalize("NFC").replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".").trim();
       const key = normalizeTeamName(raw).replace(/-a-s$/, "").replace(/-as$/, "");
       const aliases = {
         "galatasaray": "Galatasaray", "fenerbahce": "Fenerbahçe",
@@ -1594,8 +1696,10 @@ export default {
   async fetch(request, env) {
     const origin = request.headers.get("Origin") || "";
     // Allow the production GitHub Pages app and Cloudflare's own dashboard
-    // HTTP test panel. All other browser origins remain blocked.
-    const allowedOrigins = new Set([ALLOWED_ORIGIN, "https://dash.cloudflare.com"]);
+    // HTTP test panel. A Preview origin is accepted only when its separate
+    // Preview environment explicitly configures MAM_PREVIEW_ORIGIN.
+    const previewOrigin = typeof env.MAM_PREVIEW_ORIGIN === "string" ? env.MAM_PREVIEW_ORIGIN.trim() : "";
+    const allowedOrigins = new Set([ALLOWED_ORIGIN, "https://dash.cloudflare.com", ...(previewOrigin ? [previewOrigin] : [])]);
     const cors = {
       "Access-Control-Allow-Origin": origin && allowedOrigins.has(origin) ? origin : ALLOWED_ORIGIN,
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -1679,7 +1783,7 @@ export default {
       }
     }
 
-    if (request.method !== "GET" && !(request.method === "POST" && requestUrl.pathname === "/api/archive/matches")) {
+    if (request.method !== "GET" && !(request.method === "POST" && ["/api/archive/matches", "/api/archive/verify-final", "/api/archive/statistics"].includes(requestUrl.pathname))) {
       return new Response(JSON.stringify({ error: "Method not allowed" }), {
         status: 405,
         headers: { ...cors, "Content-Type": "application/json" }
@@ -2258,10 +2362,7 @@ export default {
           const value = String(source || "").toLowerCase();
           return value === "espn" ? 4 : value.includes("football-data") ? 3 : value === "api-football" ? 2 : 1;
         };
-        const normalizeTeam = value => String(value || "").normalize("NFD").toLowerCase()
-          .replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i")
-          .replace(/\b(football club|fc|afc|sk|fk|as|a\.s\.|cf|sc|club|calcio)\b/g, "")
-          .replace(/[^a-z0-9]+/g, "").trim();
+        const normalizeTeam = value => normalizeTeamName(value).replace(/-/g, "");
         const countryForLeague = (leagueId, leagueName, country, source) => canonicalLeagueCountry(source, leagueId, leagueName, country);
         const uniqueRows = new Map();
         const candidateRows = (Array.isArray(result?.results) ? result.results : []).filter(row => {
@@ -2283,11 +2384,18 @@ export default {
           const dateKey = Number.isFinite(time)
             ? new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Istanbul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(time))
             : String(row.kickoff || "").slice(0, 10);
-          const signature = home && away
+          let signature = home && away
             ? [row.league_id, dateKey, home, away].join("|")
             : String(row.source) + "|" + String(row.fixture_id);
           const previous = uniqueRows.get(signature);
-          if (!previous || sourcePriority(row.source) > sourcePriority(previous.source)) uniqueRows.set(signature, row);
+          const finished = value => ["FT","AET","PEN","AWD","WO","FINISHED","COMPLETED"].includes(String(value?.status || "").toUpperCase());
+          if (previous && String(previous.source || "").toLowerCase() === String(row.source || "").toLowerCase() &&
+              String(previous.fixture_id || "") !== String(row.fixture_id || "")) {
+            signature += "|provider-id:" + String(row.fixture_id || "");
+          }
+          const current = uniqueRows.get(signature);
+          if (!current || Number(finished(row)) > Number(finished(current)) ||
+              (finished(row) === finished(current) && sourcePriority(row.source) > sourcePriority(current.source))) uniqueRows.set(signature, row);
         }
         const deduplicatedRows = Array.from(uniqueRows.values());
         const matches = deduplicatedRows.map(row => ({
@@ -2586,6 +2694,33 @@ export default {
         });
       }
 
+      if (path === "archive/verify-final" && request.method === "POST") {
+        let body;
+        try { body = await request.json(); } catch (_) {
+          return new Response(JSON.stringify({ error: "Invalid JSON body" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+        }
+        if (!body || Object.keys(body).some(key => !["leagueId", "source", "fixtureId"].includes(key))) {
+          return new Response(JSON.stringify({ error: "Only leagueId, source, and fixtureId are accepted" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+        }
+        return verifyArchiveFinal(env, body, cors);
+      }
+      if (path === "archive/statistics" && request.method === "POST") {
+        if (!env.DB) return new Response(JSON.stringify({ error: "D1 binding DB is missing" }), { status: 503, headers: { ...cors, "Content-Type": "application/json" } });
+        let body;
+        try { body = await request.json(); } catch (_) { return new Response(JSON.stringify({ error: "Invalid JSON body" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } }); }
+        if (!body || Object.keys(body).some(key => !["source", "fixtureId", "statistics"].includes(key)) ||
+            !body.source || !body.fixtureId || !body.statistics || typeof body.statistics !== "object" ||
+            String(body.fixtureId).length > 120 || !/^[a-zA-Z0-9._:-]+$/.test(String(body.fixtureId))) {
+          return new Response(JSON.stringify({ error: "Only a source, fixtureId, and statistics payload are accepted" }), { status: 400, headers: { ...cors, "Content-Type": "application/json" } });
+        }
+        const source = canonicalArchiveSource(body.source), fixtureId = String(body.fixtureId);
+        let statisticsJson;
+        try { statisticsJson = JSON.stringify(body.statistics); } catch (_) { statisticsJson = ""; }
+        if (!statisticsJson || statisticsJson.length > 65536) return new Response(JSON.stringify({ error: "Invalid or oversized statistics payload" }), { status: 413, headers: { ...cors, "Content-Type": "application/json" } });
+        const result = await env.DB.prepare("UPDATE matches SET statistics_json=?,updated_at=CURRENT_TIMESTAMP WHERE UPPER(source)=? AND fixture_id=?")
+          .bind(statisticsJson, source, fixtureId).run();
+        return new Response(JSON.stringify({ ok: true, updated: Number(result?.meta?.changes || 0) }), { status: 200, headers: { ...cors, "Content-Type": "application/json" } });
+      }
       if (path === "archive/matches" && request.method === "POST") {
         if (!env.DB) {
           return new Response(JSON.stringify({ error: "D1 binding DB is missing" }), {
@@ -2611,12 +2746,22 @@ export default {
            statistics_json, raw_json)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(source, fixture_id) DO UPDATE SET
-           league_id=excluded.league_id, league_name=excluded.league_name,
-           country=excluded.country, kickoff=excluded.kickoff, status=excluded.status,
-           home_team_id=excluded.home_team_id, home_team=excluded.home_team,
-           away_team_id=excluded.away_team_id, away_team=excluded.away_team,
-           home_goals=excluded.home_goals, away_goals=excluded.away_goals,
-           statistics_json=excluded.statistics_json, raw_json=excluded.raw_json,
+           league_id=COALESCE(NULLIF(excluded.league_id,''),matches.league_id),
+           league_name=COALESCE(NULLIF(excluded.league_name,''),matches.league_name),
+           country=COALESCE(NULLIF(excluded.country,''),matches.country),
+           kickoff=COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff),
+           status=CASE
+             WHEN matches.status IN ('FT','AET','PEN','AWD','WO','FINISHED','COMPLETED') THEN matches.status
+             WHEN matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status IN ('NS','TBD','SCHEDULED') THEN matches.status
+             ELSE excluded.status END,
+           home_team_id=COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id),
+           home_team=COALESCE(NULLIF(excluded.home_team,''),matches.home_team),
+           away_team_id=COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id),
+           away_team=COALESCE(NULLIF(excluded.away_team,''),matches.away_team),
+           home_goals=CASE WHEN matches.status IN ('FT','AET','PEN','AWD','WO','FINISHED','COMPLETED') THEN matches.home_goals ELSE COALESCE(excluded.home_goals,matches.home_goals) END,
+           away_goals=CASE WHEN matches.status IN ('FT','AET','PEN','AWD','WO','FINISHED','COMPLETED') THEN matches.away_goals ELSE COALESCE(excluded.away_goals,matches.away_goals) END,
+           statistics_json=COALESCE(excluded.statistics_json,matches.statistics_json),
+           raw_json=COALESCE(NULLIF(excluded.raw_json,''),matches.raw_json),
            updated_at=CURRENT_TIMESTAMP`;
         const statements = [];
         let skipped = 0;
@@ -2627,12 +2772,12 @@ export default {
           const away = teams.away || {};
           const league = m?.league || {};
           const kickoff = String(fixture.date || m?.kickoff || "");
-          const homeName = String(home.name || m?.home_team || "").trim();
-          const awayName = String(away.name || m?.away_team || "").trim();
+          const homeName = bIdentity.repairMojibake(home.name || m?.home_team || "").trim();
+          const awayName = bIdentity.repairMojibake(away.name || m?.away_team || "").trim();
           if (!kickoff || !homeName || !awayName) { skipped++; continue; }
           const rawId = fixture.id ?? m?.fixture_id ?? "";
           const fixtureId = String(rawId || (kickoff + "-" + normalizeTeamName(homeName) + "-" + normalizeTeamName(awayName))).slice(0, 120);
-          const source = String(m?.mamSource || m?._source || m?.source || "app").slice(0, 60);
+          const source = canonicalArchiveSource(m?.mamSource || m?._source || m?.source);
           const leagueId = String(league.id ?? body?.leagueId ?? "unknown").slice(0, 40);
           const status = String(fixture.status?.short || m?.status || "UNK").slice(0, 30);
           const homeGoals = m?.goals?.home == null ? null : Number(m.goals.home);

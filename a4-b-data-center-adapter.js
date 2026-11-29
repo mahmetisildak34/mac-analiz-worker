@@ -368,6 +368,15 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
     const stagingWatermark = hasFixtureStaging
       ? await row("SELECT MAX(verified_at) AS updated_at FROM mam_b_fixture_staging WHERE verified=1 AND status='scheduled'")
       : null;
+    // Verified side tables can change independently of matches.updated_at.
+    // Older databases may be missing one or more additive history tables.
+    const evidenceWatermarks = await Promise.all([
+      "mam_team_match_links", "mam_verified_history_matches",
+      "mam_verified_history_statistics", "mam_verified_history_halftime"
+    ].map(async table => {
+      const exists = await row("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name=?", table);
+      return exists ? row(`SELECT MAX(verified_at) AS updated_at FROM ${table}`) : null;
+    }));
     const sourceRows = await Promise.all([
       row(`SELECT MAX(updated_at) AS updated_at FROM matches
         WHERE (status IN ('NS','TBD','SCHEDULED') AND datetime(kickoff)>=datetime(?) AND datetime(kickoff)<=datetime(?,'+30 days'))
@@ -377,7 +386,7 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       row("SELECT MAX(verified_at) AS updated_at FROM mam_team_provider_ids WHERE verified=1"),
       Promise.resolve(stagingWatermark)
     ]);
-    const sourceWatermark = sourceRows.map(item => item?.updated_at || "").join("|");
+    const sourceWatermark = [...sourceRows, ...evidenceWatermarks].map(item => item?.updated_at || "").join("|");
     const activeManifest = await row(`SELECT g.manifest_json FROM mam_b_active_generation a
       JOIN mam_b_generations g ON g.generation_id=a.generation_id WHERE a.singleton=1`);
     if (safeJson(activeManifest?.manifest_json)?.sourceWatermark === sourceWatermark) {
