@@ -1404,6 +1404,28 @@ async function releaseD1Lease(env, leaseKey, ownerToken) {
   }
 }
 
+async function readTffFixtureHtml(response) {
+  const contentType = response.headers.get("content-type") || "";
+  if (!/charset\s*=\s*["']?(?:windows-1254|iso-8859-9)\b/i.test(contentType)) {
+    return response.text();
+  }
+
+  // Workers only guarantees the UTF-8 TextDecoder. TFF still serves Turkish
+  // HTML using Windows-1254, which differs from Latin-1 at six letters.
+  const turkish = { 0xd0: "Ğ", 0xdd: "İ", 0xde: "Ş", 0xf0: "ğ", 0xfd: "ı", 0xfe: "ş" };
+  const punctuation = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008d\u008e\u008f\u0090‘’“”•–—˜™š›œ\u009d\u009eŸ";
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const chunks = [];
+  for (let start = 0; start < bytes.length; start += 8192) {
+    const codes = Uint16Array.from(bytes.subarray(start, start + 8192), byte =>
+      turkish[byte]?.charCodeAt(0) ??
+      (byte >= 0x80 && byte <= 0x9f ? punctuation.charCodeAt(byte - 0x80) : byte)
+    );
+    chunks.push(String.fromCharCode(...codes));
+  }
+  return chunks.join("");
+}
+
 export default {
   // Daily TFF fixture sync: one KV write per run, keeping free-tier writes low.
   async scheduled(event, env, ctx) {
@@ -1440,7 +1462,7 @@ export default {
     }
     // Single 15-minute cron trigger avoids account-wide trigger limits. Keep daily
     // maintenance on the 03:00 UTC quarter-hour invocation.
-    const scheduledAt = new Date();
+    const scheduledAt = new Date(event?.scheduledTime ?? Date.now());
     const isDailySync = scheduledAt.getUTCHours() === 3 && scheduledAt.getUTCMinutes() === 0;
     const isHourlySync = !isDailySync;
     if (env.DB) {
@@ -1509,7 +1531,7 @@ export default {
       }
     }
     if (isHourlySync || !env.MAM_KV) return;
-    const now = new Date();
+    const now = scheduledAt;
     const fixtures = [];
     const seen = new Set();
     const decode = value => String(value || "")
@@ -1524,7 +1546,7 @@ export default {
       .replace(/&scedil;/gi, "ş").replace(/&Scedil;/g, "Ş")
       .replace(/&inodot;/gi, "ı").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
     const cleanTeam = value => {
-      const raw = decode(value).replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".").trim();
+      const raw = decode(value).normalize("NFC").replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".").trim();
       const key = normalizeTeamName(raw).replace(/-a-s$/, "").replace(/-as$/, "");
       const aliases = {
         "galatasaray": "Galatasaray", "fenerbahce": "Fenerbahçe",
@@ -1547,7 +1569,7 @@ export default {
             headers: { "Accept": "text/html", "User-Agent": "Mozilla/5.0 MaçAnalizMerkezi/1.0" }
           });
           if (!response.ok) throw new Error("TFF hafta " + round + " HTTP " + response.status);
-          const html = await response.text();
+          const html = await readTffFixtureHtml(response);
           const text = decode(html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
             .replace(/<[^>]+>/g, " ").replace(/\s+/g, " "));
           const re = /(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}:\d{2})\s+(.+?)\s+-\s+(.+?)(?=\s+Detaylar|\s+\d{2}\.\d{2}\.\d{4}|$)/g;
@@ -1555,6 +1577,9 @@ export default {
           while ((match = re.exec(text)) !== null) {
             const [, day, month, year, time, homeRaw, awayRaw] = match;
             const home = cleanTeam(homeRaw), away = cleanTeam(awayRaw);
+            if (home.includes("\uFFFD") || away.includes("\uFFFD")) {
+              throw new Error("TFF hafta " + round + " takım adı kodlaması doğrulanamadı");
+            }
             if (!home || !away || home.length > 70 || away.length > 70) continue;
             const iso = year + "-" + month + "-" + day + "T" + time + ":00+03:00";
             const timestamp = Date.parse(iso);
