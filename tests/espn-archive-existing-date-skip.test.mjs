@@ -68,6 +68,9 @@ test("recent ESPN boards revisit partial days, protect finals and stay within th
     const recent=times.filter(url=>url.searchParams.get("dates")==="20261128-20261129");
     assert.equal(new Set(recent.map(url=>url.pathname)).size,16);
     assert.ok(times.length<=40);
+    const repeated = await sync({DB,MAM_KV:kv},1,0,10,new Date(start.getTime()+20*60000));
+    assert.equal(repeated.saved,0,"the next cycle must not rewrite an unchanged fixture");
+
     const rows=sqlite.prepare("SELECT fixture_id,status,home_goals,away_goals,statistics_json FROM matches ORDER BY fixture_id").all();
     assert.deepEqual(rows.map(r=>Object.values(r)),[
       ["espn-eng.1-101","FT",1,1,"keep"],
