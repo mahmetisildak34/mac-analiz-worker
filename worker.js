@@ -448,26 +448,7 @@ async function ensureArchiveIndexes(env) {
 // Historical matches are served read-only from existing KV data and the app's CSV/ESPN fallbacks.
 
 
-async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, maxRequests = 40) {
-  if (!env.DB || !env.MAM_KV) return { saved: 0, failed: 0, complete: false, reason: "DB or MAM_KV binding missing" };
-
-  // Adaptive archive speed: only the hourly backfill is adjusted. Start moderate,
-  // ramp up after healthy runs, and back off immediately on failures/write blocks.
-  const adaptiveSpeedKey = "mam:espn-adaptive-speed:v1";
-  let adaptiveSpeed = await env.MAM_KV.get(adaptiveSpeedKey, "json");
-  if (!adaptiveSpeed || typeof adaptiveSpeed !== "object") adaptiveSpeed = { requests: 20, healthyRuns: 0 };
-  let effectiveMaxRequests = maxRequests;
-  if (maxRequests > 10) {
-    const priorFailure = adaptiveSpeed.lastFailed > 0 || adaptiveSpeed.lastArchiveWriteBlocked === true ||
-      adaptiveSpeed.lastSummaryFailures > 0 || adaptiveSpeed.lastPendingD1WriteFailure === true;
-    const current = Math.max(16, Math.min(24, Number(adaptiveSpeed.requests) || 20));
-    effectiveMaxRequests = priorFailure ? Math.max(16, current - 4) :
-      (Number(adaptiveSpeed.healthyRuns || 0) >= 1 ? Math.min(24, current + 2) : current);
-    adaptiveSpeed = { ...adaptiveSpeed, requests: effectiveMaxRequests };
-  }
-  // ESPN scoreboard coverage mirrors the app's supported ESPN fallback competitions.
-  // Keep league IDs aligned with the app so every archived row is queryable by league.
-  const leagues = [
+const ESPN_ARCHIVE_LEAGUES = [
     // First priority: the ten main competitions from the app's agreed rollout plan.
     ["39","eng.1","Premier League","England"],
     ["203","tur.1","Süper Lig","Türkiye"],
@@ -509,6 +490,38 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
     ["15","fifa.cwc","FIFA Club World Cup","World"],
     ["307","ksa.1","Saudi Pro League","Saudi Arabia"]
   ];
+
+const CONTINUOUS_COMPETITIONS = new Set(["39","203","140","78","135","61","2","3","88","94","848","40","1","4","5"]);
+export function rollingScoreboards(scheduledAt) {
+  // Include yesterday for matches still live and tomorrow before Istanbul midnight.
+  const date = offset => new Date(scheduledAt.getTime() + (3 + offset * 24) * 3600000)
+    .toISOString().slice(0, 10).replace(/-/g, "");
+  const group = Math.floor(scheduledAt.getTime() / 300000) % 3;
+  return ESPN_ARCHIVE_LEAGUES.filter(league => CONTINUOUS_COMPETITIONS.has(league[0]))
+    .filter((_, index) => index % 3 === group)
+    .flatMap(league => [-1, 0, 1].map(offset => ({ league, date: date(offset), rolling: true })));
+}
+
+async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, maxRequests = 40, scheduledAt = null) {
+  if (!env.DB || !env.MAM_KV) return { saved: 0, failed: 0, complete: false, reason: "DB or MAM_KV binding missing" };
+
+  // Adaptive archive speed: only the hourly backfill is adjusted. Start moderate,
+  // ramp up after healthy runs, and back off immediately on failures/write blocks.
+  const adaptiveSpeedKey = "mam:espn-adaptive-speed:v1";
+  let adaptiveSpeed = await env.MAM_KV.get(adaptiveSpeedKey, "json");
+  if (!adaptiveSpeed || typeof adaptiveSpeed !== "object") adaptiveSpeed = { requests: 20, healthyRuns: 0 };
+  let effectiveMaxRequests = maxRequests;
+  if (maxRequests > 10) {
+    const priorFailure = adaptiveSpeed.lastFailed > 0 || adaptiveSpeed.lastArchiveWriteBlocked === true ||
+      adaptiveSpeed.lastSummaryFailures > 0 || adaptiveSpeed.lastPendingD1WriteFailure === true;
+    const current = Math.max(16, Math.min(24, Number(adaptiveSpeed.requests) || 20));
+    effectiveMaxRequests = priorFailure ? Math.max(16, current - 4) :
+      (Number(adaptiveSpeed.healthyRuns || 0) >= 1 ? Math.min(24, current + 2) : current);
+    adaptiveSpeed = { ...adaptiveSpeed, requests: effectiveMaxRequests };
+  }
+  // ESPN scoreboard coverage mirrors the app's supported ESPN fallback competitions.
+  // Keep league IDs aligned with the app so every archived row is queryable by league.
+  const leagues = ESPN_ARCHIVE_LEAGUES;
 
   const stateKey = "mam:espn-sync-state:v2";
   let state = await env.MAM_KV.get(stateKey, "json");
@@ -668,7 +681,8 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
   const scoreboardBudget = effectiveMaxRequests <= 10 ? 10 : (archiveBackfillActive ? 32 : (largeStatisticsBacklog ? 24 : 32));
   const summaryBatchLimit = Math.min(summaryBudget, summaryQueue.length);
   const scoreboardBatchLimit = Math.min(effectiveMaxRequests, scoreboardBudget);
-  batch = state.jobs.slice(state.cursor, state.cursor + Math.max(1, scoreboardBatchLimit));
+  const rolling = scheduledAt ? rollingScoreboards(scheduledAt) : [];
+  batch = state.jobs.slice(state.cursor, state.cursor + Math.max(0, scoreboardBatchLimit - rolling.length));
   const queueAfterDiscovery = summaryQueue.length;
 
   // Skip scoreboard requests for league/date pairs already represented in D1.
@@ -704,6 +718,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
     }
   }
 
+  jobsToFetch = [...rolling, ...jobsToFetch];
   let failed = 0;
 
   const fetchJob = async job => {
@@ -724,7 +739,16 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
         if (!homeName || !awayName || !event.id || !event.date) continue;
         const type = event.status?.type || competition.status?.type || {};
         const stateName = String(type.state || "").toLowerCase();
-        const status = type.completed === true || stateName === "post" ? "FT" : (stateName === "in" || stateName === "live") ? "LIVE" : "NS";
+        const name = String(type.name || "").toUpperCase();
+        const exceptional = { STATUS_POSTPONED: "PST", STATUS_CANCELED: "CANC",
+          STATUS_CANCELLED: "CANC", STATUS_ABANDONED: "ABD", STATUS_SUSPENDED: "SUSP" };
+        let status = exceptional[name];
+        if (!status && type.completed === true) {
+          status = name.includes("PEN") ? "PEN" : name.includes("EXTRA_TIME") ? "AET" : "FT";
+        }
+        if (!status && (stateName === "in" || stateName === "live")) status = "LIVE";
+        if (!status && stateName === "pre") status = "NS";
+        if (!status) continue;
         const fixtureId = "espn-" + slug + "-" + String(event.id);
         const score = value => value == null || value === "" ? null : (Number.isFinite(Number(value)) ? Number(value) : null);
         rows.push({
@@ -732,9 +756,9 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
           leagueId, leagueName, country, kickoff: String(event.date), status,
           homeId: home.team?.id == null ? null : String(home.team.id), homeName,
           awayId: away.team?.id == null ? null : String(away.team.id), awayName,
-          homeGoals: score(home.score), awayGoals: score(away.score), raw: JSON.stringify(event)
+          homeGoals: status === "NS" ? null : score(home.score), awayGoals: status === "NS" ? null : score(away.score), raw: JSON.stringify(event)
         });
-        if (status === "LIVE" || status === "FT") {
+        if (["LIVE","FT","AET","PEN"].includes(status)) {
           const key = "ESPN:" + fixtureId;
           const queued = summaryQueue.some(item => item.key === key) ||
             deferredSummaryQueue.some(item => item.key === key);
@@ -756,7 +780,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
       // Never discard a historical fixture job after a fixed retry count.
       // Keep failed dates in the tail of the queue so transient ESPN errors,
       // rate limits, and temporary outages are retried by later scheduled runs.
-      retryJobs.push({ ...job, attempts: attempts + 1 });
+      if (!job.rolling) retryJobs.push({ ...job, attempts: attempts + 1 });
       console.log("ESPN archive sync failed", slug, job.date, String(error?.message || error), "attempt", attempts + 1);
     }
   };
@@ -766,7 +790,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
     await Promise.all(jobsToFetch.slice(i, i + 4).map(fetchJob));
   }
 
-  const sql = "INSERT INTO matches (source, fixture_id, league_id, league_name, country, kickoff, status, home_team_id, home_team, away_team_id, away_team, home_goals, away_goals, statistics_json, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, fixture_id) DO UPDATE SET league_id=COALESCE(NULLIF(excluded.league_id,''),matches.league_id), league_name=COALESCE(NULLIF(excluded.league_name,''),matches.league_name), country=COALESCE(NULLIF(excluded.country,''),matches.country), kickoff=COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff), status=CASE WHEN matches.status IN ('FT','AET','PEN','FINISHED','COMPLETED') AND excluded.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED') THEN matches.status WHEN matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status IN ('NS','TBD','SCHEDULED') THEN matches.status ELSE excluded.status END, home_team_id=COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id), home_team=COALESCE(NULLIF(excluded.home_team,''),matches.home_team), away_team_id=COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id), away_team=COALESCE(NULLIF(excluded.away_team,''),matches.away_team), home_goals=COALESCE(excluded.home_goals,matches.home_goals), away_goals=COALESCE(excluded.away_goals,matches.away_goals), raw_json=COALESCE(NULLIF(excluded.raw_json,''),matches.raw_json), updated_at=CURRENT_TIMESTAMP WHERE matches.league_id IS NOT excluded.league_id OR matches.league_name IS NOT excluded.league_name OR matches.country IS NOT excluded.country OR matches.kickoff IS NOT excluded.kickoff OR matches.status IS NOT excluded.status OR matches.home_team_id IS NOT excluded.home_team_id OR matches.home_team IS NOT excluded.home_team OR matches.away_team_id IS NOT excluded.away_team_id OR matches.away_team IS NOT excluded.away_team OR matches.home_goals IS NOT excluded.home_goals OR matches.away_goals IS NOT excluded.away_goals";
+  const sql = "INSERT INTO matches (source, fixture_id, league_id, league_name, country, kickoff, status, home_team_id, home_team, away_team_id, away_team, home_goals, away_goals, statistics_json, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, fixture_id) DO UPDATE SET league_id=COALESCE(NULLIF(excluded.league_id,''),matches.league_id), league_name=COALESCE(NULLIF(excluded.league_name,''),matches.league_name), country=COALESCE(NULLIF(excluded.country,''),matches.country), kickoff=COALESCE(NULLIF(excluded.kickoff,''),matches.kickoff), status=CASE WHEN matches.status IN ('FT','AET','PEN','FINISHED','COMPLETED') AND excluded.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED') THEN matches.status WHEN matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status IN ('NS','TBD','SCHEDULED') THEN matches.status ELSE excluded.status END, home_team_id=COALESCE(NULLIF(excluded.home_team_id,''),matches.home_team_id), home_team=COALESCE(NULLIF(excluded.home_team,''),matches.home_team), away_team_id=COALESCE(NULLIF(excluded.away_team_id,''),matches.away_team_id), away_team=COALESCE(NULLIF(excluded.away_team,''),matches.away_team), home_goals=COALESCE(excluded.home_goals,matches.home_goals), away_goals=COALESCE(excluded.away_goals,matches.away_goals), raw_json=COALESCE(NULLIF(excluded.raw_json,''),matches.raw_json), updated_at=CURRENT_TIMESTAMP WHERE (matches.league_id IS NOT excluded.league_id OR matches.league_name IS NOT excluded.league_name OR matches.country IS NOT excluded.country OR matches.kickoff IS NOT excluded.kickoff OR matches.status IS NOT excluded.status OR matches.home_team_id IS NOT excluded.home_team_id OR matches.home_team IS NOT excluded.home_team OR matches.away_team_id IS NOT excluded.away_team_id OR matches.away_team IS NOT excluded.away_team OR matches.home_goals IS NOT excluded.home_goals OR matches.away_goals IS NOT excluded.away_goals OR excluded.status='LIVE' AND matches.raw_json IS NOT excluded.raw_json) AND NOT (matches.status IN ('FT','AET','PEN','FINISHED','COMPLETED') AND excluded.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED')) AND NOT (matches.status IN ('LIVE','1H','2H','HT','ET','P','INT') AND excluded.status='NS')";
   let saved = 0;
   let archiveWriteBlocked = false;
   for (let i = 0; i < rows.length; i += 50) {
@@ -779,7 +803,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
       saved += result.reduce((sum, item) => sum + (Number(item?.meta?.changes) || 0), 0);
     } catch (archiveWriteError) {
       archiveWriteBlocked = true;
-      retryJobs.push(...jobsToFetch.map(job => ({ ...job, attempts: Number(job.attempts || 0) + 1 })));
+      retryJobs.push(...jobsToFetch.filter(job => !job.rolling).map(job => ({ ...job, attempts: Number(job.attempts || 0) + 1 })));
       console.log("ESPN archive D1 write blocked; preserving scoreboard jobs for retry", String(archiveWriteError?.message || archiveWriteError));
       break;
     }
@@ -1064,6 +1088,9 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
   // Report avoided provider calls so operators can verify deduplication live.
   const archiveSkipReport = {
     ranAt: new Date().toISOString(),
+    rollingCompetitions: [...new Set(rolling.map(job => job.league[0]))],
+    rollingDates: [...new Set(rolling.map(job => job.date))],
+    failures: failed, archiveWriteBlocked, saved,
     consideredJobs: batch.length,
     fetchedJobs: jobsToFetch.length,
     skippedExistingDays
@@ -1335,7 +1362,7 @@ async function fetchTffFirstLeagueWeek(round) {
   });
   if (!response.ok) throw new Error("TFF 1. Lig HTTP " + response.status);
   const html = await readTffFixtureHtml(response);
-  const activeRound = Number(html.match(/class=haftaNoActive><a href=Default\.aspx\?pageID=142&hafta=(\d+)#mac/i)?.[1]);
+  const activeRound = Number(html.match(/class=haftaNo(?:Active|Off)><a href=Default\.aspx\?pageID=142&hafta=(\d+)#(?:mac|grp)/i)?.[1]);
   if (!activeRound || (round && round !== activeRound)) throw new Error("TFF 1. Lig hafta doğrulanamadı");
   const fixtures = [];
   for (const [row] of html.matchAll(/<tr\b[^>]*class="haftaninMaclariTr"[^>]*>[\s\S]*?<\/tr>/gi)) {
@@ -1351,10 +1378,15 @@ async function fetchTffFirstLeagueWeek(round) {
     if (!id || !home || !away || (home + away).includes("\uFFFD")) {
       throw new Error("TFF 1. Lig fikstür kimliği veya takım adı doğrulanamadı");
     }
+    const teamId = side => {
+      const cell = row.match(new RegExp('class="' + side + '"[^>]*>([\\s\\S]*?)</td>', "i"))?.[1];
+      return cell?.match(/kulupID=(\d+)/i)?.[1] || null;
+    };
     fixtures.push({
       fixture: { id: "tff-match-" + id, date: kickoff, status: { short: "NS", elapsed: null } },
       league: { id: 204, name: "Trendyol 1. Lig", country: "Türkiye", round: activeRound + ". Hafta" },
-      teams: { home: { id: null, name: home }, away: { id: null, name: away } },
+      teams: { home: { id: teamId("haftaninMaclariEv"), name: home },
+        away: { id: teamId("haftaninMaclariDeplasman"), name: away } },
       goals: { home: null, away: null },
       source: "TFF"
     });
@@ -1374,42 +1406,36 @@ async function syncTffFirstLeague(kv, scheduledAt) {
   }), { expirationTtl: 7 * 24 * 60 * 60 });
 }
 
+async function prepareRollingAnalysis(env) {
+  if (!await bAdapter.isDataCenterEnabled(env)) return;
+  const bLease = await acquireD1Lease(env, WORKER_B_LEASE_KEY);
+  if (!bLease.acquired) {
+    console.log("Rolling analysis preparation skipped; another scheduled job owns the D1 lease", bLease.reason);
+    return;
+  }
+  const preparationStartedAt = performance.now();
+  try {
+    const layer = bAdapter.createWorkerBLayer({ DB: env.DB, core: bCore, identityApi: bIdentity });
+    const result = await layer.prepareFromD1Upcoming();
+    console.log("Rolling analysis preparation completed", JSON.stringify({ noOp: !!result.noOp,
+      readyFixtures: result.readyFixtures || 0, changes: result.changes || null,
+      archiveFixtureCount: result.archiveFixtureCount ?? null, stagedFixtureCount: result.stagedFixtureCount ?? null,
+      elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)),
+      d1Metrics: result.d1Metrics || { statementCount: 0, rowsRead: 0, rowsWritten: 0, durationMs: 0 } }));
+  } catch (error) {
+    // B is optional: absent B schema, incomplete A snapshot, or a failed
+    // candidate must not alter the prior B generation or the 5-minute path.
+    console.log("Rolling analysis preparation skipped; existing data path remains active",
+      JSON.stringify({ error: String(error?.message || error).slice(0, 300),
+        elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)) }));
+  } finally {
+    await releaseD1Lease(env, WORKER_B_LEASE_KEY, bLease.ownerToken);
+  }
+}
+
 export default {
-  // Daily TFF fixture sync: one KV write per run, keeping free-tier writes low.
   async scheduled(event, env, ctx) {
-    if (event?.cron === bAdapter.DAILY_B_CRON_UTC) {
-      if (!(await bAdapter.isDataCenterEnabled(env))) {
-        console.log("B daily preparation disabled; existing archive and live path remains active");
-        return;
-      }
-      if (!env.DB) return;
-      const bLease = await acquireD1Lease(env, WORKER_B_LEASE_KEY);
-      if (!bLease.acquired) {
-        console.log("B daily preparation skipped; another scheduled job owns the D1 lease", bLease.reason);
-        return;
-      }
-      const preparationStartedAt = performance.now();
-      try {
-        const layer = bAdapter.createWorkerBLayer({ DB: env.DB, core: bCore, identityApi: bIdentity });
-        const result = await layer.prepareFromD1Upcoming();
-        console.log("B daily preparation completed", JSON.stringify({ noOp: !!result.noOp,
-          readyFixtures: result.readyFixtures || 0, changes: result.changes || null,
-          archiveFixtureCount: result.archiveFixtureCount ?? null, stagedFixtureCount: result.stagedFixtureCount ?? null,
-          elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)),
-          d1Metrics: result.d1Metrics || { statementCount: 0, rowsRead: 0, rowsWritten: 0, durationMs: 0 } }));
-      } catch (error) {
-        // B is optional: absent B schema, incomplete A snapshot, or a failed
-        // candidate must not alter the prior B generation or the 5-minute path.
-          console.log("B daily preparation skipped; existing data path remains active",
-          JSON.stringify({ error: String(error?.message || error).slice(0, 300),
-            elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)) }));
-      } finally {
-        await releaseD1Lease(env, WORKER_B_LEASE_KEY, bLease.ownerToken);
-      }
-      return;
-    }
-    // Single 15-minute cron trigger avoids account-wide trigger limits. Keep daily
-    // maintenance on the 03:00 UTC quarter-hour invocation.
+    if (event?.cron !== "*/5 * * * *") return;
     const scheduledAt = new Date(event?.scheduledTime ?? Date.now());
     const isDailySync = scheduledAt.getUTCHours() === 3 && scheduledAt.getUTCMinutes() === 0;
     const isHourlySync = !isDailySync;
@@ -1434,10 +1460,12 @@ export default {
       }
 
       try {
-        await syncEspnFixturesToD1(env, 900, 180, isHourlySync ? 32 : 10);
+        await syncEspnFixturesToD1(env, 900, 180, isHourlySync ? 32 : 10, scheduledAt);
       } catch (archiveError) {
         console.log("ESPN archive/summary sync error", String(archiveError?.message || archiveError));
       }
+
+      await prepareRollingAnalysis(env);
 
       if (isDailySync && env.MAM_KV) {
         try {
@@ -1478,12 +1506,13 @@ export default {
         await releaseD1Lease(env, WORKER_SYNC_LEASE_KEY, syncLease.ownerToken);
       }
     }
-    if (isHourlySync || !env.MAM_KV) return;
+    if (!env.MAM_KV || scheduledAt.getUTCMinutes() % 15 !== 0) return;
     try {
       await syncTffFirstLeague(env.MAM_KV, scheduledAt);
     } catch (error) {
       console.warn("TFF 1. Lig snapshot retained:", String(error?.message || error));
     }
+    if (!isDailySync) return;
     const now = scheduledAt;
     const fixtures = [];
     const seen = new Set();
@@ -1570,7 +1599,10 @@ export default {
            league_id=excluded.league_id, league_name=excluded.league_name,
            country=excluded.country, kickoff=excluded.kickoff, status=excluded.status,
            home_team=excluded.home_team, away_team=excluded.away_team,
-           raw_json=excluded.raw_json, updated_at=CURRENT_TIMESTAMP`;
+           raw_json=excluded.raw_json, updated_at=CURRENT_TIMESTAMP
+           WHERE matches.status IN ('NS','TBD','SCHEDULED') AND (
+             matches.kickoff IS NOT excluded.kickoff OR matches.home_team IS NOT excluded.home_team
+             OR matches.away_team IS NOT excluded.away_team OR matches.raw_json IS NOT excluded.raw_json)`;
         const statements = fixtures.map(m => env.DB.prepare(sql).bind(
           "TFF", String(m.fixture.id), "203", "Trendyol Süper Lig", "Türkiye",
           String(m.fixture.date), "NS", null, String(m.teams.home.name), null,
