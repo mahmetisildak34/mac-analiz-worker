@@ -24,7 +24,7 @@ const values = (status, homeId, awayId, homeName, awayName, homeGoals, awayGoals
   status, homeId, homeName, awayId, awayName, homeGoals, awayGoals, null, raw
 ];
 
-test("archive upsert preserves final score and trusted identity fields on incomplete replay", () => {
+test("archive upsert preserves final scores on incomplete or conflicting scoreboard replay", () => {
   const db = dbWithSchema();
   try {
     const upsert = db.prepare(sql);
@@ -39,9 +39,9 @@ test("archive upsert preserves final score and trusted identity fields on incomp
     assert.equal(row.home_goals, 2);
     assert.equal(row.away_goals, 1);
     assert.equal(row.raw_json, '{"complete":true}');
-    upsert.run(...values("FT", "100", "200", "Alpha FC", "Beta FC", 3, 1, '{"corrected":true}'));
+    upsert.run(...values("FT", "100", "200", "Alpha FC", "Beta FC", 3, 1, '{"conflicting":true}'));
     assert.deepEqual({ ...db.prepare("SELECT status,home_goals,away_goals FROM matches").get() },
-      { status: "FT", home_goals: 3, away_goals: 1 });
+      { status: "FT", home_goals: 2, away_goals: 1 });
   } finally {
     db.close();
   }
