@@ -502,6 +502,65 @@ export function rollingScoreboards(scheduledAt) {
     .flatMap(league => [-1, 0, 1].map(offset => ({ league, date: date(offset), rolling: true })));
 }
 
+// Check one older unresolved fixture per available upstream slot. The cursor
+// advances past postponed or unavailable events and wraps after the last row.
+export async function reconcileOverdueFinal(db, scheduledAt, cursor) {
+  const cutoff = new Date(scheduledAt.getTime() - 86400000).toISOString();
+  const ids = [...CONTINUOUS_COMPETITIONS];
+  const candidate = await db.prepare(`
+    SELECT kickoff,fixture_id,league_id FROM matches
+    WHERE source IN ('ESPN','app') AND fixture_id LIKE 'espn-%'
+      AND status IN ('NS','TBD','SCHEDULED','LIVE','1H','2H','HT','ET','P','INT')
+      AND league_id IN (${ids.map(() => '?').join(',')}) AND kickoff < ?
+      AND (kickoff,fixture_id) < (?,?)
+    ORDER BY kickoff DESC,fixture_id DESC LIMIT 1
+  `).bind(...ids, cutoff, cursor?.kickoff || cutoff, cursor?.fixture_id || '').first();
+  if (!candidate) return null;
+  const league = ESPN_ARCHIVE_LEAGUES.find(entry => entry[0] === candidate.league_id);
+  const prefix = 'espn-' + league[1] + '-';
+  const eventId = candidate.fixture_id.slice(prefix.length);
+  if (!candidate.fixture_id.startsWith(prefix) || !/^\d+$/.test(eventId)) return candidate;
+  try {
+    const response = await fetch(ESPN_BASE + '/' + league[1] + '/summary?event=' + eventId);
+    if (!response.ok) throw new Error('ESPN HTTP ' + response.status);
+    const {header} = await response.json();
+    const match = header?.competitions?.find(item => String(item.id) === eventId);
+    if (String(header?.id) !== eventId || match?.status?.type?.completed !== true ||
+        Date.parse(match.date) !== Date.parse(candidate.kickoff)) return candidate;
+    const status = {STATUS_FULL_TIME:'FT', STATUS_FINAL:'FT', STATUS_FINAL_AET:'AET',
+      STATUS_FINAL_PEN:'PEN', STATUS_FINAL_PENALTIES:'PEN'}[match.status.type.name];
+    const home = match.competitors?.find(team => team.homeAway === 'home');
+    const away = match.competitors?.find(team => team.homeAway === 'away');
+    if (!status || !home?.id || !away?.id || home.id === away.id ||
+        ![home.score,away.score].every(value => /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)))) return candidate;
+    const scores = [Number(home.score),Number(away.score)];
+    const filters = `fixture_id=? AND league_id=? AND home_team_id=? AND away_team_id=?
+      AND julianday(kickoff)=julianday(?) AND json_valid(raw_json)
+      AND status IN ('NS','TBD','SCHEDULED','LIVE','1H','2H','HT','ET','P','INT')
+      AND NOT EXISTS (SELECT 1 FROM matches final WHERE final.fixture_id=matches.fixture_id
+        AND final.source IN ('ESPN','app') AND final.status IN ('FT','AET','PEN','FINISHED','COMPLETED')
+        AND (final.home_goals IS NOT ? OR final.away_goals IS NOT ?))`;
+    const identity = [candidate.fixture_id, candidate.league_id, String(home.id), String(away.id), match.date,...scores];
+    const update = 'UPDATE matches SET status=?,home_goals=?,away_goals=?,updated_at=CURRENT_TIMESTAMP,raw_json=';
+    const espn = db.prepare(update + `json_set(raw_json,'$.status',json(?),'$.competitions[0].status',json(?),
+      '$.competitions[0].competitors[0].score',CASE json_extract(raw_json,'$.competitions[0].competitors[0].homeAway') WHEN 'home' THEN ? ELSE ? END,
+      '$.competitions[0].competitors[1].score',CASE json_extract(raw_json,'$.competitions[0].competitors[1].homeAway') WHEN 'home' THEN ? ELSE ? END)
+      WHERE source='ESPN' AND json_extract(raw_json,'$.id')=?
+      AND json_extract(raw_json,'$.competitions[0].competitors[0].homeAway') IN ('home','away')
+      AND json_extract(raw_json,'$.competitions[0].competitors[1].homeAway') IN ('home','away')
+      AND json_extract(raw_json,'$.competitions[0].competitors[0].homeAway')<>json_extract(raw_json,'$.competitions[0].competitors[1].homeAway')
+      AND ` + filters).bind(status,...scores,JSON.stringify(match.status),JSON.stringify(match.status),
+        String(home.score),String(away.score),String(home.score),String(away.score),eventId,...identity);
+    const app = db.prepare(update + `json_set(raw_json,'$.fixture.status',json_object('short',?),
+      '$.goals.home',?,'$.goals.away',?) WHERE source='app' AND json_extract(raw_json,'$.fixture.id')=? AND ` +
+      filters).bind(status,...scores,status,...scores,candidate.fixture_id,...identity);
+    await db.batch([espn,app]);
+  } catch (error) {
+    console.warn('Overdue ESPN final will be revisited', candidate.fixture_id, String(error?.message || error));
+  }
+  return candidate;
+}
+
 async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, maxRequests = 40, scheduledAt = null) {
   if (!env.DB || !env.MAM_KV) return { saved: 0, failed: 0, complete: false, reason: "DB or MAM_KV binding missing" };
 
@@ -682,7 +741,17 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
   const summaryBatchLimit = Math.min(summaryBudget, summaryQueue.length);
   const scoreboardBatchLimit = Math.min(effectiveMaxRequests, scoreboardBudget);
   const rolling = scheduledAt ? rollingScoreboards(scheduledAt) : [];
-  batch = state.jobs.slice(state.cursor, state.cursor + Math.max(0, scoreboardBatchLimit - rolling.length));
+  const backfillSlots = Math.max(0, scoreboardBatchLimit - rolling.length);
+  let finalCheckSlots = 0;
+  if (scheduledAt && backfillSlots) {
+    try {
+      state.finalCheckCursor = await reconcileOverdueFinal(env.DB, scheduledAt, state.finalCheckCursor);
+      finalCheckSlots = state.finalCheckCursor ? 1 : 0;
+    } catch (error) {
+      console.warn('Overdue fixture lookup deferred', String(error?.message || error));
+    }
+  }
+  batch = state.jobs.slice(state.cursor, state.cursor + backfillSlots - finalCheckSlots);
   const queueAfterDiscovery = summaryQueue.length;
 
   // Skip scoreboard requests for league/date pairs already represented in D1.
@@ -697,12 +766,12 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
     for (const job of batch) {
       const leagueId = String(job?.league?.[0] || "");
       const date = String(job?.date || "");
-      if (!/^\\d{8}$/.test(date) || !leagueId) continue;
+      if (!/^\d{8}$/.test(date) || !leagueId) continue;
       const isoDate = date.slice(0, 4) + "-" + date.slice(4, 6) + "-" + date.slice(6, 8);
       const nextDate = new Date(isoDate + "T00:00:00.000Z");
       nextDate.setUTCDate(nextDate.getUTCDate() + 1);
       clauses.push("(league_id = ? AND kickoff >= ? AND kickoff < ?)");
-      bindings.push(leagueId, isoDate, nextDate.toISOString());
+      bindings.push(leagueId, isoDate, nextDate.toISOString().slice(0, 10));
     }
     if (clauses.length) {
       const existingResult = await env.DB.prepare(
@@ -2649,7 +2718,10 @@ export default {
            away_team_id=excluded.away_team_id, away_team=excluded.away_team,
            home_goals=excluded.home_goals, away_goals=excluded.away_goals,
            statistics_json=excluded.statistics_json, raw_json=excluded.raw_json,
-           updated_at=CURRENT_TIMESTAMP`;
+           updated_at=CURRENT_TIMESTAMP
+          WHERE matches.status NOT IN ('FT','AET','PEN','FINISHED','COMPLETED')
+             OR (excluded.status IN ('FT','AET','PEN','FINISHED','COMPLETED')
+               AND excluded.home_goals IS matches.home_goals AND excluded.away_goals IS matches.away_goals)`;
         const statements = [];
         let skipped = 0;
         for (const m of incoming) {
