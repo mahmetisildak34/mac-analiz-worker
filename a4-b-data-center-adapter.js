@@ -539,11 +539,23 @@ WHERE mam_team_match_links.verification_source=excluded.verification_source AND 
   async function readFixtureBundle(key) {
     const active = await row("SELECT generation_id FROM mam_b_active_generation WHERE singleton=1");
     if (!active) return null;
+    const numericEvent = /^espn:(\d+)$/.exec(key)?.[1];
+    let storageKey = `fixture:${key}`;
+    if (numericEvent) {
+      // Match the public event ID only within this generation and provider.
+      const matches = await rows(`SELECT item_key FROM mam_b_generation_items
+        WHERE generation_id=? AND item_kind='fixture' AND (item_key=? OR item_key GLOB ?)
+        LIMIT 2`, active.generation_id, storageKey, `fixture:espn:espn-*-${numericEvent}`);
+      if (matches.length !== 1) return null;
+      storageKey = matches[0].item_key;
+    }
     const base = await row(`SELECT p.payload_json FROM mam_b_generation_items i
       JOIN mam_b_payloads p ON p.payload_hash=i.payload_hash WHERE i.generation_id=? AND i.item_key=? AND i.item_kind='fixture'`,
-      active.generation_id, `fixture:${key}`);
+      active.generation_id, storageKey);
     if (!base) return null;
     const fixture = safeJson(base.payload_json);
+    if (!fixture || storageKey !== `fixture:${String(fixture.provider).toLowerCase()}:${fixture.providerFixtureId}`) return null;
+    if (numericEvent) fixture.providerFixtureId = numericEvent;
     const analyses = {};
     for (const side of ["home", "away"]) {
       const analysisKey = fixture?.teamAnalysisKeys?.[side];
