@@ -105,3 +105,17 @@ test("retired trigger cannot prepare even when both analysis gates are open", as
   assert.equal(reads, 0);
   assert.equal(tracker.calls, 0);
 });
+
+
+test("rolling scoreboards honor the reduced maintenance budget without splitting a league window", () => {
+  const tick = new Date("2026-12-07T03:00:00Z");
+  const jobs = rollingScoreboards(tick, 10);
+  assert.equal(jobs.length, 9);
+  assert.equal(new Set(jobs.map(job => job.league[0])).size, 3);
+  for (const id of new Set(jobs.map(job => job.league[0]))) {
+    assert.equal(jobs.filter(job => job.league[0] === id).length, 3);
+  }
+  assert.equal(rollingScoreboards(tick, 0).length, 0);
+  assert.equal(rollingScoreboards(tick, 16).length, 15);
+  assert.match(workerSource, /rollingScoreboards\(scheduledAt, scoreboardBatchLimit\)/);
+});

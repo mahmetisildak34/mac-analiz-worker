@@ -492,13 +492,17 @@ const ESPN_ARCHIVE_LEAGUES = [
   ];
 
 const CONTINUOUS_COMPETITIONS = new Set(["39","203","140","78","135","61","2","3","88","94","848","40","1","4","5"]);
-export function rollingScoreboards(scheduledAt) {
+export function rollingScoreboards(scheduledAt, maxRequests = Infinity) {
   // Include yesterday for matches still live and tomorrow before Istanbul midnight.
   const date = offset => new Date(scheduledAt.getTime() + (3 + offset * 24) * 3600000)
     .toISOString().slice(0, 10).replace(/-/g, "");
   const group = Math.floor(scheduledAt.getTime() / 300000) % 3;
   return ESPN_ARCHIVE_LEAGUES.filter(league => CONTINUOUS_COMPETITIONS.has(league[0]))
     .filter((_, index) => index % 3 === group)
+    // Keep the three-day window intact per league and honor the shared request cap.
+    // The daily maintenance tick has a smaller budget; the next rotation refreshes
+    // the remaining leagues without consuming unbudgeted upstream requests.
+    .slice(0, Math.max(0, Math.floor(maxRequests / 3)))
     .flatMap(league => [-1, 0, 1].map(offset => ({ league, date: date(offset), rolling: true })));
 }
 
@@ -740,7 +744,7 @@ async function syncEspnFixturesToD1(env, lookBackDays = 45, lookAheadDays = 14, 
   const scoreboardBudget = effectiveMaxRequests <= 10 ? 10 : (archiveBackfillActive ? 32 : (largeStatisticsBacklog ? 24 : 32));
   const summaryBatchLimit = Math.min(summaryBudget, summaryQueue.length);
   const scoreboardBatchLimit = Math.min(effectiveMaxRequests, scoreboardBudget);
-  const rolling = scheduledAt ? rollingScoreboards(scheduledAt) : [];
+  const rolling = scheduledAt ? rollingScoreboards(scheduledAt, scoreboardBatchLimit) : [];
   const backfillSlots = Math.max(0, scoreboardBatchLimit - rolling.length);
   let finalCheckSlots = 0;
   if (scheduledAt && backfillSlots) {
