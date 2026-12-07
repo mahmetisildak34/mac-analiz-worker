@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import worker from "../worker.js";
+import worker, { rollingScoreboards } from "../worker.js";
 import adapter from "../a4-b-data-center-adapter.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -38,7 +38,7 @@ test("daily preparation exits before D1 access when either switch is closed", as
   const runtimeClosed = guardedDb();
   await worker.scheduled({ cron: adapter.DAILY_B_CRON_UTC }, {
     MAM_DATA_CENTER_B_RELEASE_GATE: "true",
-    MAM_KV: { async get() { return "off"; } },
+    MAM_KV: { async get() { throw Error("obsolete trigger touched KV"); } },
     DB: runtimeClosed.DB
   }, {});
   assert.equal(runtimeClosed.calls, 0);
@@ -78,6 +78,44 @@ test("an opened gate reaches only the B read and keeps D1 failure on the existin
 test("both release defaults remain false and the five-minute cron is preserved", () => {
   assert.equal(wrangler.vars.MAM_DATA_CENTER_B_RELEASE_GATE, "false");
   assert.equal(wrangler.previews.vars.MAM_DATA_CENTER_B_RELEASE_GATE, "false");
-  assert.deepEqual(wrangler.triggers.crons, ["*/5 * * * *", adapter.DAILY_B_CRON_UTC]);
-  assert.match(workerSource, /if \(event\?\.cron === bAdapter\.DAILY_B_CRON_UTC\)/);
+  assert.deepEqual(wrangler.triggers.crons, ["*/5 * * * *"]);
+  assert.ok(workerSource.includes('if (event?.cron !== "*/5 * * * *") return;'));
+});
+
+test("three ticks refresh every ESPN competition across the Istanbul date boundary", () => {
+  const ids = new Set();
+  for (const minute of ["20:55", "21:00", "21:05"]) {
+    const jobs = rollingScoreboards(new Date("2026-11-29T" + minute + ":00Z"));
+    assert.equal(jobs.length, 15);
+    const expected = minute === "20:55" ? ["20261128","20261129","20261130"] : ["20261129","20261130","20261201"];
+    assert.deepEqual([...new Set(jobs.map(job => job.date))], expected);
+    for (const job of jobs) ids.add(job.league[0]);
+  }
+  assert.equal(ids.size, 15);
+  assert.ok(!ids.has("204")); // First League uses the separate official TFF refresh.
+});
+
+test("retired trigger cannot prepare even when both analysis gates are open", async () => {
+  let reads = 0;
+  const tracker = guardedDb();
+  await worker.scheduled({ cron: adapter.DAILY_B_CRON_UTC }, {
+    DB: tracker.DB, MAM_DATA_CENTER_B_RELEASE_GATE: "true",
+    MAM_KV: { async get() { reads++; return "on"; } }
+  });
+  assert.equal(reads, 0);
+  assert.equal(tracker.calls, 0);
+});
+
+
+test("rolling scoreboards honor the reduced maintenance budget without splitting a league window", () => {
+  const tick = new Date("2026-12-07T03:00:00Z");
+  const jobs = rollingScoreboards(tick, 10);
+  assert.equal(jobs.length, 9);
+  assert.equal(new Set(jobs.map(job => job.league[0])).size, 3);
+  for (const id of new Set(jobs.map(job => job.league[0]))) {
+    assert.equal(jobs.filter(job => job.league[0] === id).length, 3);
+  }
+  assert.equal(rollingScoreboards(tick, 0).length, 0);
+  assert.equal(rollingScoreboards(tick, 16).length, 15);
+  assert.match(workerSource, /rollingScoreboards\(scheduledAt, scoreboardBatchLimit\)/);
 });

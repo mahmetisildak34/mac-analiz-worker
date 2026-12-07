@@ -18,6 +18,26 @@ async function isDataCenterEnabled(env) {
   }
 }
 
+// ESPN event snapshots identify both sides and carry an explicit kickoff offset.
+function espnScheduledFixture(item, raw) {
+  if (String(item.source).toLowerCase() !== "espn" || !raw.id ||
+      !String(item.fixture_id).endsWith(`-${raw.id}`) ||
+      raw.competitions?.length !== 1) return null;
+  const competition = raw.competitions[0];
+  const kickoff = competition.date;
+  if (String(competition.id) !== String(raw.id) ||
+      typeof kickoff !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(kickoff) ||
+      !Number.isFinite(Date.parse(kickoff)) || Date.parse(raw.date) !== Date.parse(kickoff) ||
+      competition.competitors?.length !== 2) return null;
+  const home = competition.competitors.find(team => team.homeAway === "home")?.team;
+  const away = competition.competitors.find(team => team.homeAway === "away")?.team;
+  if (!home?.id || !away?.id || !home.displayName || !away.displayName) return null;
+  const storedIds = [String(item.home_team_id), String(item.away_team_id)];
+  const homeId = String(home.id), awayId = String(away.id);
+  if (homeId === awayId || !storedIds.includes(homeId) || !storedIds.includes(awayId)) return null;
+  return { kickoff, home, away };
+}
+
 function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toISOString() }) {
   if (!DB || !core || typeof core.prepareDataCenter !== "function" ||
       typeof core.publishDataCenter !== "function" || typeof identityApi?.resolveIdentity !== "function") {
@@ -137,6 +157,25 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       WHERE selected.team_id=? AND selected.side='home' AND selected.match_date < substr(?,1,10)
         AND m.kickoff < ? AND upper(m.status) IN ('FT','AET','PEN','COMPLETED','FINISHED','FULL TIME')
         AND m.home_goals IS NOT NULL AND m.away_goals IS NOT NULL
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR EXISTS (
+            SELECT 1 FROM mam_verified_history_matches proof
+            WHERE proof.provider=m.source AND proof.provider_fixture_id=m.fixture_id
+              AND proof.verified=1 AND proof.status='completed'
+              AND julianday(proof.kickoff)=julianday(m.kickoff)
+              AND proof.home_team_id=h.team_id AND proof.away_team_id=a.team_id
+              AND proof.home_score=m.home_goals AND proof.away_score=m.away_goals
+          )
+        )
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR NOT EXISTS (
+            SELECT 1 FROM mam_verified_history_matches direct
+            WHERE direct.provider=m.source AND direct.provider_fixture_id=m.fixture_id
+              AND direct.team_id=selected.team_id AND direct.verified=1 AND direct.status='completed'
+          )
+        )
       UNION
       SELECT DISTINCT m.source, m.fixture_id, m.league_id, m.kickoff, m.status,
              m.home_goals, m.away_goals, m.statistics_json, m.raw_json,
@@ -150,6 +189,25 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       WHERE selected.team_id=? AND selected.side='away' AND selected.match_date < substr(?,1,10)
         AND m.kickoff < ? AND upper(m.status) IN ('FT','AET','PEN','COMPLETED','FINISHED','FULL TIME')
         AND m.home_goals IS NOT NULL AND m.away_goals IS NOT NULL
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR EXISTS (
+            SELECT 1 FROM mam_verified_history_matches proof
+            WHERE proof.provider=m.source AND proof.provider_fixture_id=m.fixture_id
+              AND proof.verified=1 AND proof.status='completed'
+              AND julianday(proof.kickoff)=julianday(m.kickoff)
+              AND proof.home_team_id=h.team_id AND proof.away_team_id=a.team_id
+              AND proof.home_score=m.home_goals AND proof.away_score=m.away_goals
+          )
+        )
+        AND (
+          (h.verification_source<>'mam_verified_history_matches' AND a.verification_source<>'mam_verified_history_matches')
+          OR NOT EXISTS (
+            SELECT 1 FROM mam_verified_history_matches direct
+            WHERE direct.provider=m.source AND direct.provider_fixture_id=m.fixture_id
+              AND direct.team_id=selected.team_id AND direct.verified=1 AND direct.status='completed'
+          )
+        )
       UNION
       SELECT v.provider, v.provider_fixture_id, v.competition_id, v.kickoff, v.status,
              v.home_score, v.away_score, NULL, NULL, v.home_team_id, v.away_team_id,
@@ -364,6 +422,29 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
   async function prepareFromD1Upcoming() {
     resetD1Metrics();
     const generatedAt = now();
+    const linkCandidates = await row("SELECT 1 AS present FROM sqlite_master WHERE type='view' AND name='mam_verified_history_link_candidates'");
+    let linksChanged = false;
+    if (linkCandidates) {
+      // Reconcile before the watermark shortcut so newly verified or corrected links are materialized.
+      const results = await DB.batch([
+        DB.prepare(`INSERT INTO mam_team_match_links
+  (provider,provider_fixture_id,side,match_date,team_id,provider_team_id,raw_team_name,verified_at,verification_source,approved_by)
+SELECT provider,provider_fixture_id,side,match_date,team_id,provider_team_id,raw_team_name,verified_at,verification_source,approved_by
+FROM mam_verified_history_link_candidates
+WHERE 1
+ON CONFLICT(provider,provider_fixture_id,side) DO UPDATE SET
+  match_date=excluded.match_date, team_id=excluded.team_id, provider_team_id=excluded.provider_team_id,
+  raw_team_name=excluded.raw_team_name, verified_at=excluded.verified_at
+WHERE mam_team_match_links.verification_source=excluded.verification_source AND (
+  mam_team_match_links.match_date IS NOT excluded.match_date OR mam_team_match_links.team_id IS NOT excluded.team_id
+  OR mam_team_match_links.provider_team_id IS NOT excluded.provider_team_id
+  OR mam_team_match_links.raw_team_name IS NOT excluded.raw_team_name
+  OR mam_team_match_links.verified_at IS NOT excluded.verified_at
+)`)
+      ]);
+      for (const result of results) recordD1Meta(result?.meta);
+      linksChanged = results.some(result => Number(result?.meta?.changes || 0) > 0);
+    }
     const hasFixtureStaging = await row("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='mam_b_fixture_staging'");
     const stagingWatermark = hasFixtureStaging
       ? await row("SELECT MAX(verified_at) AS updated_at FROM mam_b_fixture_staging WHERE verified=1 AND status='scheduled'")
@@ -377,10 +458,20 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
       row("SELECT MAX(verified_at) AS updated_at FROM mam_team_provider_ids WHERE verified=1"),
       Promise.resolve(stagingWatermark)
     ]);
+    {
+      const [historyVersion, statisticsVersion] = await Promise.all([
+        row("SELECT MAX(verified_at) AS updated_at, COUNT(*) AS count FROM mam_verified_history_matches"),
+        (await hasVerifiedStatisticsTable())
+          ? row("SELECT MAX(verified_at) AS updated_at, COUNT(*) AS count FROM mam_verified_history_statistics") : null
+      ]);
+      for (const version of [historyVersion, statisticsVersion]) {
+        sourceRows.push({ updated_at: `${version?.updated_at || ""}:${version?.count || 0}` });
+      }
+    }
     const sourceWatermark = sourceRows.map(item => item?.updated_at || "").join("|");
     const activeManifest = await row(`SELECT g.manifest_json FROM mam_b_active_generation a
       JOIN mam_b_generations g ON g.generation_id=a.generation_id WHERE a.singleton=1`);
-    if (safeJson(activeManifest?.manifest_json)?.sourceWatermark === sourceWatermark) {
+    if (!linksChanged && safeJson(activeManifest?.manifest_json)?.sourceWatermark === sourceWatermark) {
       return { noOp: true, reason: "source_watermark_unchanged", fixtureCount: 0, sourceWatermark,
         d1Metrics: d1MetricsSnapshot() };
     }
@@ -399,15 +490,16 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
     ]);
     const archiveFixtures = upcoming.map(item => {
       const raw = safeJson(item.raw_json) || {};
+      const espn = espnScheduledFixture(item, raw);
       const home = raw.teams?.home || raw.home || {};
       const away = raw.teams?.away || raw.away || {};
       const countryCode = /^[A-Za-z]{2}$/.test(String(item.country || "")) ? String(item.country).toUpperCase() : "";
       return { provider: String(item.source), providerFixtureId: String(item.fixture_id),
-        competitionId: String(item.league_id), kickoff: item.kickoff, status: "scheduled",
-        home: { provider: String(item.source), providerTeamId: item.home_team_id ?? home.id ?? null,
-          name: item.home_team || home.name || "", countryCode },
-        away: { provider: String(item.source), providerTeamId: item.away_team_id ?? away.id ?? null,
-          name: item.away_team || away.name || "", countryCode } };
+        competitionId: String(item.league_id), kickoff: espn?.kickoff ?? item.kickoff, status: "scheduled",
+        home: { provider: String(item.source), providerTeamId: espn?.home.id ?? item.home_team_id ?? home.id ?? null,
+          name: espn?.home.displayName || item.home_team || home.name || "", countryCode },
+        away: { provider: String(item.source), providerTeamId: espn?.away.id ?? item.away_team_id ?? away.id ?? null,
+          name: espn?.away.displayName || item.away_team || away.name || "", countryCode } };
     }).filter(item => item.provider && item.providerFixtureId && item.competitionId && item.kickoff);
     const stagedFixtures = stagedUpcoming.map(item => ({
       provider: String(item.provider), providerFixtureId: String(item.provider_fixture_id),
@@ -421,7 +513,10 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
     const keyOf = fixture => `${fixture.provider.toLowerCase()}:${fixture.providerFixtureId}`;
     for (const fixture of archiveFixtures) fixturesByKey.set(keyOf(fixture), fixture);
     for (const fixture of stagedFixtures) if (!fixturesByKey.has(keyOf(fixture))) fixturesByKey.set(keyOf(fixture), fixture);
-    const fixtures = [...fixturesByKey.values()];
+    const fixtures = [...fixturesByKey.values()].filter(fixture => {
+      const kickoff = Date.parse(fixture.kickoff);
+      return kickoff >= Date.parse(generatedAt) && kickoff <= Date.parse(upcomingUntil);
+    });
     const competitions = [...new Set(fixtures.map(item => item.competitionId))].sort();
     if (!competitions.length) return { noOp: true, reason: "no_upcoming_A_snapshot", fixtureCount: 0, sourceWatermark,
       d1Metrics: d1MetricsSnapshot(), archiveFixtureCount: 0, stagedFixtureCount: 0 };
@@ -444,11 +539,23 @@ function createWorkerBLayer({ DB, core, identityApi, now = () => new Date().toIS
   async function readFixtureBundle(key) {
     const active = await row("SELECT generation_id FROM mam_b_active_generation WHERE singleton=1");
     if (!active) return null;
+    const numericEvent = /^espn:(\d+)$/.exec(key)?.[1];
+    let storageKey = `fixture:${key}`;
+    if (numericEvent) {
+      // Match the public event ID only within this generation and provider.
+      const matches = await rows(`SELECT item_key FROM mam_b_generation_items
+        WHERE generation_id=? AND item_kind='fixture' AND (item_key=? OR item_key GLOB ?)
+        LIMIT 2`, active.generation_id, storageKey, `fixture:espn:espn-*-${numericEvent}`);
+      if (matches.length !== 1) return null;
+      storageKey = matches[0].item_key;
+    }
     const base = await row(`SELECT p.payload_json FROM mam_b_generation_items i
       JOIN mam_b_payloads p ON p.payload_hash=i.payload_hash WHERE i.generation_id=? AND i.item_key=? AND i.item_kind='fixture'`,
-      active.generation_id, `fixture:${key}`);
+      active.generation_id, storageKey);
     if (!base) return null;
     const fixture = safeJson(base.payload_json);
+    if (!fixture || storageKey !== `fixture:${String(fixture.provider).toLowerCase()}:${fixture.providerFixtureId}`) return null;
+    if (numericEvent) fixture.providerFixtureId = numericEvent;
     const analyses = {};
     for (const side of ["home", "away"]) {
       const analysisKey = fixture?.teamAnalysisKeys?.[side];
