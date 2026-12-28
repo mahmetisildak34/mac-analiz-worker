@@ -8,6 +8,10 @@ assert.ok(start >= 0 && end > start, "cross-source enrichment function exists");
 const fn = worker.slice(start, end);
 
 assert.ok(fn.includes('mam:cross-source-scan-cursors:v4'), "scan uses a versioned durable checkpoint");
+assert.ok(fn.includes("dailyRescanDue"), "completed historical scans become eligible for a daily incremental rescan");
+assert.ok(fn.includes("Date.now() - completedAt >= 24 * 60 * 60 * 1000"), "completed scan cursors refresh on a 24-hour cycle");
+assert.ok(fn.includes("completedAt: sourceDone && missingDone ? Date.now() : 0"), "the completion timestamp is persisted with the cursor checkpoint");
+assert.ok(worker.includes("Date.now() - lastEnrichmentAt >= 5 * 60 * 1000"), "bounded cross-source batches can advance on the five-minute Worker cadence");
 assert.ok(fn.includes('if (!env.MAM_KV) return'), "scan must pause rather than run without durable checkpoints");
 assert.ok(fn.includes("LIMIT 240"), "source scan is bounded at 240 rows");
 assert.ok(fn.includes("LIMIT 120"), "ESPN scan is bounded at 120 rows");
