@@ -221,3 +221,23 @@ All D1 statements in this run were SELECT-only; successful query metadata report
 - Preview data audit remains 153 completed matches without statistics (TFF 149/149, ESPN 4/9,024). The TFF payload currently allowed by the source constraint contains fixtures and scores but not those statistics.
 - Three D1 Time Travel bookmarks and the 408/408 KV backup readback are available; no D1 restore drill was run. Do not merge or production-deploy until preview endpoint acceptance, restore safety, the 24-hour cycle, and statistics coverage are all proven.
 - No production Worker, D1, KV, Cron, Poisson v1.2, other engine, or other automation was changed.
+
+
+## Follow-up — 2026-12-28 23:03 Europe/Istanbul
+
+### Live GitHub and Cloudflare audit
+- Rechecked both safe branches: frontend safe branch is identical to main; Worker safe branch was 16 commits ahead / 0 behind before this follow-up. Existing changes retained; PR #110 and Worker PR #79 remain merged; no other named PR was modified.
+- Cloudflare account inventory read-only: three D1 databases remain present (archive, Preview, isolated test) and six KV namespaces remain present. Production Worker schedule readback is still exactly `1 21 * * *` and `*/5 * * * *`; production D1 and Worker bindings remain unchanged.
+- Preview D1 SELECT-only audit: 11,141 matches / 16 organizations; 153 completed matches lack statistics; 5,988 team-match side links across 3,345 fixtures; 1,376 verified-history candidates and 1,502 verified-history rows. Query metadata reported 0 rows written.
+- ESPN status breakdown confirms 9,023 FT rows with 4 missing statistics, 1 AET row with none missing, and 1,883 NS rows with no statistics (expected before completion).
+- Live production KV checkpoint read (no write): v4 source cursor is complete at 2026-11-18; missing-stat cursor is incomplete and has advanced into future fixtures (2027-01-28). Its last report scanned 120 rows, of which none yielded usable source statistics. Preview v4 cursor is complete. This demonstrates avoidable work paging through unstarted fixtures in the missing-stat scan.
+
+### Safe-branch correction
+- Added a new independent checkpoint key `mam:cross-source-scan-cursors:v5`; the v4 key and its contents are left untouched for audit/rollback.
+- Both source and missing-ESPN bounded queries now select only completed statuses (`FT`, `AET`, `PEN`). This prevents the historical-statistics repair loop from paging through 1,883 not-started ESPN fixtures and makes newly completed fixtures eligible on the next daily rescan.
+- Added regression assertions for the v5 checkpoint and completed-only query predicate. No D1, KV, Worker deployment, Cron, production resource, data source, or fast-analysis setting was changed.
+- CI has not yet run for these commits; do not treat this change as accepted until branch checks pass and the Preview cursor is observed advancing against the v5 key.
+
+### Remaining gates
+- TFF league 204 still has 149/149 completed fixtures without statistics; the currently permitted TFF fixture/score feed has no match-level statistics. ESPN has 4 additional completed matches missing statistics. No provider was changed and no values were fabricated.
+- Full Hosted Preview HTTP acceptance and a real isolated D1 restore drill remain outstanding. Keep both production Cron triggers and the fast-analysis gate unchanged.
