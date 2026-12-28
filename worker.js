@@ -150,8 +150,15 @@ async function enrichExactCrossSourceMatches(env) {
   // a finished historical scan, and every invocation reads at most 240+120 rows.
   const cursorKey = "mam:cross-source-scan-cursors:v4";
   const cursors = (await env.MAM_KV.get(cursorKey, "json")) || {};
-  const sourceState = cursors.source || { cursor: null, complete: false };
-  const missingState = cursors.missing || { cursor: null, complete: false };
+  const storedSourceState = cursors.source || { cursor: null, complete: false };
+  const storedMissingState = cursors.missing || { cursor: null, complete: false };
+  const completedAt = Number(cursors.completedAt || 0);
+  // Re-scan completed cursors once per 24 hours so late-arriving provider
+  // statistics and historical corrections are discovered without a midnight job.
+  const dailyRescanDue = storedSourceState.complete && storedMissingState.complete &&
+    (!completedAt || Date.now() - completedAt >= 24 * 60 * 60 * 1000);
+  const sourceState = dailyRescanDue ? { cursor: null, complete: false } : storedSourceState;
+  const missingState = dailyRescanDue ? { cursor: null, complete: false } : storedMissingState;
   const sourceCursor = sourceState.cursor || null;
   const missingCursor = missingState.cursor || null;
 
@@ -367,7 +374,8 @@ async function enrichExactCrossSourceMatches(env) {
     missing: { cursor: scannedMissingRows.length ? {
       kickoff: scannedMissingRows[scannedMissingRows.length - 1].kickoff,
       fixtureId: scannedMissingRows[scannedMissingRows.length - 1].fixture_id
-    } : missingCursor, complete: missingDone }
+    } : missingCursor, complete: missingDone },
+    completedAt: sourceDone && missingDone ? Date.now() : 0
   };
   await env.MAM_KV.put(cursorKey, JSON.stringify(nextCursors));
   const report = {
@@ -1555,7 +1563,7 @@ export default {
       try {
         const enrichmentThrottleKey = "mam:cross-source-enrichment-last:v8";
         const lastEnrichmentAt = Number(env.MAM_KV ? await env.MAM_KV.get(enrichmentThrottleKey) : 0);
-        if (!lastEnrichmentAt || Date.now() - lastEnrichmentAt >= 6 * 60 * 60 * 1000) {
+        if (!lastEnrichmentAt || Date.now() - lastEnrichmentAt >= 5 * 60 * 1000) {
           const crossSourceStats = await enrichExactCrossSourceMatches(env);
           console.log("Scheduled cross-source statistics enrichment", crossSourceStats);
           if (env.MAM_KV) await env.MAM_KV.put(enrichmentThrottleKey, String(Date.now()), { expirationTtl: 60 * 60 * 48 });
