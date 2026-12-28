@@ -57,3 +57,27 @@ No Cron was disabled. No other automation was changed. No production Worker depl
 - FotMob has no documented public developer API; community integrations describe fresh polling/live-fixture behaviour, but these are not an official source contract.
 
 **Acceptance status:** Preview verified-history link migration passed its database checks and the fresh KV recovery copy passed exact readback verification. Full 24-hour incremental historical repair, completed-statistics coverage, Hosted Preview end-to-end acceptance, and a D1 restore drill remain incomplete. Production release remains gated.
+
+## Follow-up verification — 2026-12-28 15:03 Europe/Istanbul
+
+This follow-up is additive; it does not change the prior acceptance record.
+
+### GitHub state rechecked
+- Frontend safe branch exists and is identical to `main` (0 ahead, 0 behind).
+- Worker safe branch exists and is now 5 commits ahead of `main`, 0 behind; compare reports 12 changed files. This supersedes the earlier four-commit/11-file snapshot above.
+- PR #110 and Worker PR #79 are merged; neither was modified.
+- Worker PRs #70, #69, #67, #57, #55, #47, #27, #12, #8 and #4 remain open and were not modified. No merge or deployment was attempted.
+
+### Cloudflare live inventory and Preview read-only checks
+- Account inventory still contains three D1 databases: `mac-analiz-arsiv`, `mac-analiz-preview`, and `mam-statistics-isolated-test`.
+- Six KV namespaces are present, including the production history namespace and the preview/recovery namespaces. No KV values were overwritten in this follow-up.
+- Deployed Worker `odd-sunset-6c83` remains on version `066c4ba9-03c6-4a85-bcad-3c86cafcaec6`; the observed schedules remain `*/5 * * * *` and `1 21 * * *`. Production was not changed.
+- Preview D1 confirms migration marker `0009_verified_history_links.sql`; verified-link candidate view returns 1,376 sides / 688 fixtures; persisted team-match links remain 5,988 sides / 3,345 fixtures; verified history remains 1,502 rows / 756 fixtures.
+- Preview completed-statistics audit still reports ESPN 9,024 completed rows with 4 missing statistics and TFF 149 completed rows with 149 missing statistics. The database still contains 16 league IDs and 11,141 match rows.
+- No daily retry rows were present in `mam_daily_history_retry_state` at this read.
+
+### Decision
+- Do not enable the fast-analysis gate: statistics completeness is not met.
+- Do not disable or alter the 21:01 UTC schedule or any other Cron. Existing code's 24-hour D1 maintenance guard and 6-hour enrichment throttle are not proof that the full historical repair has passed acceptance.
+- No safe write can populate the 149 TFF statistics rows from the currently stored TFF fixture/score payload. Existing-source ESPN cross-source enrichment also has only four missing completed rows, and the existing scan recorded no usable source statistics in its scanned batch. No new data source was introduced and no statistics were fabricated.
+- Full Hosted Preview end-to-end acceptance, a D1 restore drill, 24-hour incremental repair acceptance, and the remaining statistics backlog are still open. Production release remains gated.
