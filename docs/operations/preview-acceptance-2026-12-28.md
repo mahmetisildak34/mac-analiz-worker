@@ -116,3 +116,30 @@ All queries below were SELECT-only; D1 metadata reported `rows_written: 0` and `
 - The six-commit safe branch was preserved. No code change was made because the current evidence does not establish a safe, isolated change that would resolve the TFF completed-statistics gap; the current TFF source payload has no stats to map.
 - No D1 restore drill was attempted; no recovery restore endpoint was called. The prior fresh KV readback evidence remains the latest recorded backup-copy verification, not a restore proof.
 - Do not disable the 21:01 UTC schedule, do not modify the five-minute schedule, and do not enable the fast-analysis gate. Full 24-hour incremental repair acceptance, a real D1 restore drill, and the 149 missing TFF completed-match statistics remain outstanding.
+
+
+## Follow-up verification — 2026-12-28 18:03 Europe/Istanbul
+
+### GitHub state
+- Frontend safe branch still compares identical to `main` (0 ahead / 0 behind).
+- Worker safe branch compares 7 commits ahead / 0 behind; 12 changed files. No reset, rebase, force-push, or merge.
+- PR #110 and Worker PR #79 are closed/merged. PR #80 (“Sürekli fikstür güncellemesi ve gün içi analiz hazırlığı”) remains open and draft, with the safe branch as its head; it is not modified in this run.
+- The named existing Worker PRs #70, #69, #67, #57, #55, #47, #27, #12, #8, and #4 remain open and untouched.
+- GitHub Actions for head `220b14e99b0bc70e71e1b3f83aec47bf361cea85` returned one completed successful `Deploy Cloudflare Worker` workflow. No separate regression-test workflow or status check was returned for that head in this lookup.
+
+### Cloudflare read-only verification
+- D1 inventory: `mac-analiz-preview`, `mac-analiz-arsiv`, and `mam-statistics-isolated-test`; six KV namespaces remain present.
+- Production Cron readback remains `1 21 * * *` and `*/5 * * * *`. No schedules or deployed versions were changed.
+- Preview D1 SELECT-only audit: 11,141 rows across 16 league IDs; 9,173 completed rows; 153 completed rows have empty statistics payloads. ESPN has 4 missing completed-stat rows; TFF league 204 has 149/149 completed rows without stats. The TFF league 203 fixture cache has 59 unstarted rows; no stats are expected for those.
+- Team-match links remain 5,988 side rows across 3,345 provider fixtures and 215 canonical teams. `mam_daily_history_retry_state` remains empty. All D1 query metadata reported `rows_written: 0` and `changed_db: false`.
+- Recovery KV namespace `e4bfca40c00a4abe9ba0fca387832f12` returned 408 backup keys under `mam-recovery-20261228T1005Z:`. Manifest `__mam_recovery_manifest_20261228T1005Z__` reports 380 production + 28 Preview keys, 408 exact readbacks, and three D1 Time Travel bookmarks. This is backup-copy verification only; a D1 restore drill remains unperformed.
+
+### Public source check
+- The official TFF 2026/27 1. Lig page exposes round fixtures and scorelines, not per-match possession/shots or a match-statistics payload: https://www.tff.org/?pageID=142
+- A public 2026/27 1. Lig statistics page identifies FotMob as its source and displays aggregate team/player metrics, including possession and shots: https://ilk11ler.com/lig/trendyol-1-lig-98/istatistikler
+- This does not establish a permitted per-match source contract or authorize adding FotMob to the existing provider set. No data source was added and no missing statistics were fabricated.
+
+### Decision
+- The new five-minute incremental-preview path is present on the open draft PR, but a successful deploy workflow alone is not end-to-end acceptance. The preview endpoint could not be fetched through the public web inspection channel in this run.
+- Keep both production Cron triggers and the fast-analysis gate unchanged.
+- Remaining release blockers: full Hosted Preview end-to-end proof, a safe D1 restore drill, completion of 24-hour incremental historical-repair acceptance, and 149 TFF completed-match statistics. The last item requires either a currently permitted source that actually supplies match-level stats or explicit authorization to add a provider; the current official TFF payload does not.
