@@ -143,3 +143,33 @@ All queries below were SELECT-only; D1 metadata reported `rows_written: 0` and `
 - The new five-minute incremental-preview path is present on the open draft PR, but a successful deploy workflow alone is not end-to-end acceptance. The preview endpoint could not be fetched through the public web inspection channel in this run.
 - Keep both production Cron triggers and the fast-analysis gate unchanged.
 - Remaining release blockers: full Hosted Preview end-to-end proof, a safe D1 restore drill, completion of 24-hour incremental historical-repair acceptance, and 149 TFF completed-match statistics. The last item requires either a currently permitted source that actually supplies match-level stats or explicit authorization to add a provider; the current official TFF payload does not.
+
+## Follow-up verification — 2026-12-28 20:03 Europe/Istanbul
+
+### GitHub state checked before any work
+- Worker safe branch compares 10 commits ahead / 0 behind main; 13 changed files. No branch rewrite, merge, or deploy was performed.
+- Frontend safe branch remains identical to main (0 ahead / 0 behind).
+- PR #80 remains open, draft, mergeable, and points from the Worker safe branch to main; head SHA: 3f5ebec0243f9094fc9b41e8632217f1f72d4d07.
+- Protected PRs #70, #69, #67, #57, #55, #47, #27, #12, #8 and #4 remain open and were not modified. PR #110 and Worker PR #79 remain merged.
+- GitHub Actions run 52332868238 for PR #80 head 3f5ebec0243f9094fc9b41e8632217f1f72d4d07 completed successfully for the Worker deploy workflow (2026-12-28 16:06 UTC). This is not complete Preview end-to-end acceptance.
+
+### Cloudflare read-only checks
+- Account inventory returned the same three D1 databases: mac-analiz-preview, mac-analiz-arsiv, and mam-statistics-isolated-test.
+- Production Worker odd-sunset-6c83 still has Cron triggers 1 21 * * * and */5 * * * *; both are unchanged. Deployed settings retain D1 binding DB to mac-analiz-arsiv and MAM_DATA_CENTER_B_RELEASE_GATE=false.
+- Preview schema read confirms matches.statistics_json (not statistics). An initial read-only probe using the wrong column name failed with SQLITE_ERROR and made no changes.
+- Corrected SELECT-only audit: 11,141 total matches across 16 league IDs; completed ESPN rows show 4 missing statistics (league 5); TFF league 204 has 149 completed rows and all 149 lack statistics.
+- mam_team_match_links: 5,988 side rows / 3,345 provider fixtures / 215 canonical teams.
+- mam_daily_history_retry_state: 0 rows. This is an empty retry-state table, not evidence that historical repair has completed.
+- All successful D1 reads reported changed_db=false and rows_written=0. No D1 or KV writes were made in this run.
+
+### Current public-source check
+- Sofascore's official widget page says embedded widgets display live stats and update as on-field actions change: https://corporate.sofascore.com/widgets
+- Sofascore support says it cannot share provider API endpoints: https://sofascore.helpscoutdocs.com/article/129-sports-data-api-availability (last updated 2025-11-06).
+- FotMob public material describes live match updates and in-depth stats, but the reviewed material does not define an official public match-statistics API contract or grant redistribution rights.
+- No public-source evidence authorizes adding FotMob/Sofascore as a production provider under the existing source constraint. No provider, design, D1 schema, or production configuration was changed.
+
+### Decision
+- Do not promote PR #80 or enable fast analysis. The 149 TFF completed-match statistics remain absent, and the four ESPN rows remain absent.
+- Keep the 21:01 and five-minute Cron triggers intact. A successful workflow run and code-level 24-hour cursor logic do not prove a complete 24-hour historical repair cycle or Hosted Preview end-to-end acceptance.
+- A real D1 restore drill is still outstanding; KV exact-readback and D1 bookmark records are backup evidence, not proof that restore works.
+- No code/data mutation was safe in this run. Production, archives, Poisson v1.2, all other engines, and other automations remain untouched.
