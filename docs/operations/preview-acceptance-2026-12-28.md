@@ -81,3 +81,38 @@ This follow-up is additive; it does not change the prior acceptance record.
 - Do not disable or alter the 21:01 UTC schedule or any other Cron. Existing code's 24-hour D1 maintenance guard and 6-hour enrichment throttle are not proof that the full historical repair has passed acceptance.
 - No safe write can populate the 149 TFF statistics rows from the currently stored TFF fixture/score payload. Existing-source ESPN cross-source enrichment also has only four missing completed rows, and the existing scan recorded no usable source statistics in its scanned batch. No new data source was introduced and no statistics were fabricated.
 - Full Hosted Preview end-to-end acceptance, a D1 restore drill, 24-hour incremental repair acceptance, and the remaining statistics backlog are still open. Production release remains gated.
+
+
+## Follow-up verification — 2026-12-28 17:04 Europe/Istanbul
+
+### GitHub branch and protected PR checks
+- Frontend safe branch remains identical to `main` (0 ahead / 0 behind).
+- Worker safe branch is 6 commits ahead of `main`, 0 behind; current compare lists 12 changed files. Existing changes were retained; no reset, rebase, merge, or deploy was performed.
+- PR #110 and Worker PR #79 are both closed/merged. Their merged states were read from GitHub and left unchanged.
+- Existing open Worker PRs were enumerated and left untouched. In particular, no changes were made to any of the named PRs #70, #69, #67, #57, #55, #47, #27, #12, #8, or #4.
+- The open PR titled “Sürekli fikstür güncellemesi ve gün içi analiz hazırlığı” remains separate from this safe branch; no attempt was made to duplicate or supersede it.
+
+### Cloudflare live configuration
+- Cloudflare account inventory still reports three D1 databases: `mam-statistics-isolated-test`, `mac-analiz-preview`, and `mac-analiz-arsiv`.
+- Six KV namespaces are present, including the existing production history namespace and the recovery/preview namespaces.
+- Deployed Worker schedule readback remains `*/5 * * * *` and `1 21 * * *`. No schedule or deployed Worker version was changed.
+- Preview D1 table inventory includes `matches`, `mam_team_match_links`, `mam_verified_history_matches`, `mam_verified_history_statistics`, and the daily retry/checkpoint tables.
+
+### Read-only Preview audit
+All queries below were SELECT-only; D1 metadata reported `rows_written: 0` and `changed_db: false`.
+- `matches`: 11,141 rows across 16 league IDs.
+- ESPN: 9,023 FT + 1 AET; 4 FT rows have empty statistics. (The 9,024 completed ESPN total is unchanged.)
+- TFF: 149 FT rows, all 149 with empty statistics; 74 NS rows also have empty statistics.
+- `mam_team_match_links`: 5,988 side rows, 3,345 distinct provider fixtures, 215 canonical teams.
+- `mam_daily_history_retry_state`: 0 rows. This confirms no persisted daily retry backlog is currently queued; it does not prove all historical data has been repaired.
+- No Preview or production data was written, deleted, reset, or exported.
+
+### Public reference refresh
+- Sofascore's current App Store listing (version-history entries dated 2026-12-14 and 2026-12-07) advertises detailed match statistics, live auto-refresh, and match-event updates: https://apps.apple.com/cg/app/sofascore-live-sports-scores/id1176147574
+- FotMob's current App Store listing shows incremental app releases on 2026-12-08 and 2026-12-03, with behind-the-scenes reliability updates and fixture-table features: https://apps.apple.com/in/app/fotmob-football-live-scores/id488575683
+- These public product descriptions support event-driven/ongoing refresh as a UX reference, but do not publish a guaranteed polling interval or an API contract that can be transplanted into this system. Existing data sources and architecture were not changed.
+
+### Decision for this run
+- The six-commit safe branch was preserved. No code change was made because the current evidence does not establish a safe, isolated change that would resolve the TFF completed-statistics gap; the current TFF source payload has no stats to map.
+- No D1 restore drill was attempted; no recovery restore endpoint was called. The prior fresh KV readback evidence remains the latest recorded backup-copy verification, not a restore proof.
+- Do not disable the 21:01 UTC schedule, do not modify the five-minute schedule, and do not enable the fast-analysis gate. Full 24-hour incremental repair acceptance, a real D1 restore drill, and the 149 missing TFF completed-match statistics remain outstanding.
