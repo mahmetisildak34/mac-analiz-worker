@@ -205,3 +205,19 @@ All D1 statements in this run were SELECT-only; successful query metadata report
 - The 24-hour cursor logic, five-minute trigger, Preview migration, verified team-link reconciliation, and backup manifest have concrete repository/Cloudflare evidence. However, a successful CI validation and Cloudflare preview deployment do not substitute for reachable Hosted Preview endpoint acceptance or a D1 restore drill.
 - The 149 TFF completed-match statistics remain unavailable in the currently permitted TFF fixture/score payload; the four ESPN completed-match statistics also remain missing. No statistics were fabricated and no source was changed.
 - Keep PR #80 draft, both Cron triggers, and the fast-analysis gate unchanged. Production release remains gated on reachable Preview end-to-end acceptance, a safe isolated D1 restore drill, a complete 24-hour repair cycle, and resolution of all 153 missing completed-match statistics under the existing source constraint.
+
+
+## Follow-up correction — 2026-12-28 21:03 Europe/Istanbul
+
+### Preserve the 00:01 fallback until rolling acceptance
+- A fresh review of PR #80's diff found that its candidate config removed `1 21 * * *` and its scheduled handler had removed the `DAILY_B_CRON_UTC` branch before the 24-hour rolling mechanism had passed acceptance. This contradicted the release instruction.
+- Restored `1 21 * * *` alongside `*/5 * * * *` in `wrangler.jsonc`, and restored the daily B handler branch in `worker.js`. The handler remains fail-closed because both the environment release gate and KV runtime switch are still off; no B release was enabled.
+- Updated `tests/data-center-gate.test.mjs` to assert both Cron entries remain and the daily fallback remains disabled before Preview acceptance.
+- GitHub Actions run 52354645787 first exposed the stale test expectations (the old tests explicitly required removing the daily Cron). The test and config assertions were corrected. Follow-up run 52354758157 completed successfully: JavaScript syntax plus all 24 regression-test steps passed; the validation job conclusion is `success`. No deploy job ran.
+- Current PR #80 head is `a7b7b676a042add2c4ffdc7fbab769e2235e2999`, still open and draft. The live Cloudflare schedule readback remains `1 21 * * *` and `*/5 * * * *`; no production schedule was changed.
+
+### Remaining acceptance blockers
+- The preview URL is reported as deployed by Cloudflare's PR bot, but direct HTTP inspection of the preview root and public archive endpoints still fails in the available inspection channel. Hosted Preview end-to-end acceptance is therefore not claimed.
+- Preview data audit remains 153 completed matches without statistics (TFF 149/149, ESPN 4/9,024). The TFF payload currently allowed by the source constraint contains fixtures and scores but not those statistics.
+- Three D1 Time Travel bookmarks and the 408/408 KV backup readback are available; no D1 restore drill was run. Do not merge or production-deploy until preview endpoint acceptance, restore safety, the 24-hour cycle, and statistics coverage are all proven.
+- No production Worker, D1, KV, Cron, Poisson v1.2, other engine, or other automation was changed.
