@@ -7,7 +7,7 @@ const end = worker.indexOf("// Safe, additive D1 indexes", start);
 assert.ok(start >= 0 && end > start, "cross-source enrichment function exists");
 const fn = worker.slice(start, end);
 
-assert.ok(fn.includes('mam:cross-source-scan-cursors:v4'), "scan uses a versioned durable checkpoint");
+assert.ok(fn.includes('mam:cross-source-scan-cursors:v5'), "scan uses a versioned durable checkpoint");
 assert.ok(fn.includes("dailyRescanDue"), "completed historical scans become eligible for a daily incremental rescan");
 assert.ok(fn.includes("Date.now() - completedAt >= 24 * 60 * 60 * 1000"), "completed scan cursors refresh on a 24-hour cycle");
 assert.ok(fn.includes("completedAt: sourceDone && missingDone ? Date.now() : 0"), "the completion timestamp is persisted with the cursor checkpoint");
@@ -15,6 +15,7 @@ assert.ok(worker.includes("Date.now() - lastEnrichmentAt >= 5 * 60 * 1000"), "bo
 assert.ok(fn.includes('if (!env.MAM_KV) return'), "scan must pause rather than run without durable checkpoints");
 assert.ok(fn.includes("LIMIT 240"), "source scan is bounded at 240 rows");
 assert.ok(fn.includes("LIMIT 120"), "ESPN scan is bounded at 120 rows");
+assert.ok(fn.includes("status IN ('FT','AET','PEN')"), "both source and target scans are restricted to completed statuses");
 const selectionSql = fn.slice(fn.indexOf("const sourceSql"), fn.indexOf("const [sourceResult"));
 assert.ok(!selectionSql.includes("json_array_length"), "selection queries must not use unbounded JSON predicates");
 assert.ok(fn.includes("sourceState.complete ? Promise.resolve({ results: [] })"), "completed source scan must not restart");
