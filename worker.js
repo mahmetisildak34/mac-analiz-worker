@@ -148,7 +148,7 @@ async function enrichExactCrossSourceMatches(env) {
 
   // v4 uses durable keyset cursors and a completed flag. It never restarts
   // a finished historical scan, and every invocation reads at most 240+120 rows.
-  const cursorKey = "mam:cross-source-scan-cursors:v4";
+  const cursorKey = "mam:cross-source-scan-cursors:v5";
   const cursors = (await env.MAM_KV.get(cursorKey, "json")) || {};
   const storedSourceState = cursors.source || { cursor: null, complete: false };
   const storedMissingState = cursors.missing || { cursor: null, complete: false };
@@ -164,10 +164,10 @@ async function enrichExactCrossSourceMatches(env) {
 
   // Use bounded keyset windows. JSON completeness is checked in JS only after
   // selecting at most 120 ESPN rows, avoiding an unbounded JSON predicate scan.
-  const sourceSql = "SELECT source, fixture_id, kickoff, country, league_name, home_team, away_team, home_goals, away_goals, statistics_json FROM matches WHERE source != 'ESPN' AND statistics_json IS NOT NULL AND TRIM(statistics_json) NOT IN ('', 'null')" +
+  const sourceSql = "SELECT source, fixture_id, kickoff, country, league_name, home_team, away_team, home_goals, away_goals, statistics_json FROM matches WHERE source != 'ESPN' AND status IN ('FT','AET','PEN') AND statistics_json IS NOT NULL AND TRIM(statistics_json) NOT IN ('', 'null')" +
     (sourceCursor ? " AND (kickoff > ? OR (kickoff = ? AND (fixture_id > ? OR (fixture_id = ? AND source > ?))))" : "") +
     " ORDER BY kickoff ASC, fixture_id ASC, source ASC LIMIT 240";
-  const missingSql = "SELECT source, fixture_id, kickoff, country, league_name, home_team, away_team, home_goals, away_goals, statistics_json FROM matches WHERE source = 'ESPN'" +
+  const missingSql = "SELECT source, fixture_id, kickoff, country, league_name, home_team, away_team, home_goals, away_goals, statistics_json FROM matches WHERE source = 'ESPN' AND status IN ('FT','AET','PEN')" +
     (missingCursor ? " AND (kickoff > ? OR (kickoff = ? AND fixture_id > ?))" : "") +
     " ORDER BY kickoff ASC, fixture_id ASC LIMIT 120";
   const [sourceResult, missingResult] = await Promise.all([
