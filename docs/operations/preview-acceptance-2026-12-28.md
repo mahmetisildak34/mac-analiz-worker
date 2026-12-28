@@ -173,3 +173,35 @@ All queries below were SELECT-only; D1 metadata reported `rows_written: 0` and `
 - Keep the 21:01 and five-minute Cron triggers intact. A successful workflow run and code-level 24-hour cursor logic do not prove a complete 24-hour historical repair cycle or Hosted Preview end-to-end acceptance.
 - A real D1 restore drill is still outstanding; KV exact-readback and D1 bookmark records are backup evidence, not proof that restore works.
 - No code/data mutation was safe in this run. Production, archives, Poisson v1.2, all other engines, and other automations remain untouched.
+
+## Follow-up verification — 2026-12-28 21:03 Europe/Istanbul
+
+### GitHub and preview deployment
+- Rechecked both safe branches before work: frontend remains identical to `main`; Worker safe branch is 11 commits ahead / 0 behind, with 13 changed files. No rebase, force-push, merge, or production deploy was performed.
+- PR #80 remains open, draft, and mergeable at head `a689256e02eb6745481d98589edb7e83396fdca5`. PR #110 and Worker PR #79 are already merged. The named Worker PRs #70, #69, #67, #57, #55, #47, #27, #12, #8 and #4 remain open and were not modified.
+- GitHub Actions run 52343546756 completed successfully: the `validate` job passed all 28 listed steps; the `deploy` job was skipped. Cloudflare's PR bot separately reports a preview deployment for commit `a689256` at `https://e5af00f8-odd-sunset-6c83.m-ahmetisildak34.workers.dev`. The public web inspection channel could not fetch the root or the read-only archive endpoints, so this is deployment evidence, not end-to-end API acceptance.
+
+### Preview D1 read-only audit
+All D1 statements in this run were SELECT-only; successful query metadata reported `changed_db=false` and `rows_written=0`.
+- Preview `matches`: 11,141 rows across 16 league IDs.
+- ESPN: 10,918 rows / 9,024 completed; 4 completed rows lack statistics.
+- TFF: 223 rows / 149 completed; all 149 completed rows lack statistics. Total completed rows missing statistics: 153.
+- `mam_team_match_links`: 5,988 side rows across 3,345 fixtures; 216 canonical team identities.
+- `mam_verified_history_link_candidates`: 1,376 side candidates across 688 fixtures; 0 candidates remain unresolved.
+- `mam_verified_history_matches`: 1,502 rows across 756 fixtures; `mam_verified_history_statistics`: 10,386 rows.
+- The production archive D1 was also read without writes: 225,881 match rows / 526 league IDs; its `mam_team_match_links` table currently has 0 rows. The verified-link migration remains Preview-only; it was not applied to production.
+
+### Recovery evidence and cursor state
+- Recovery namespace `e4bfca40c00a4abe9ba0fca387832f12` still contains the 2026-12-28 recovery prefix and manifest. The manifest reports 380 production + 28 Preview KV values (408 total) with exact readback verification and three D1 Time Travel bookmark IDs (production, Preview, isolated test). The manifest and D1 recovery-points value were read successfully in this run; the current Preview and production cursor backup values were also read successfully.
+- Current Preview cross-source cursor: source complete, missing-row cursor complete; no `completedAt` field is present. The last stored scan report (17:55 UTC) says 0 source rows scanned, 0 missing ESPN rows scanned, 0 updates, scan complete. The code's missing-`completedAt` guard will schedule a fresh bounded 24-hour rescan on the next eligible invocation. Production cursor remains source-complete / missing-row-incomplete.
+- A D1 restore operation was deliberately not run: the available Time Travel bookmarks and KV readback prove recoverability metadata and backup-copy integrity, not a successful restore drill. No database was restored, reset, or overwritten.
+
+### Cron and release gate
+- Preview and production Worker schedule readbacks both show `1 21 * * *` and `*/5 * * * *`. The current Worker `scheduled()` handler returns immediately for any cron other than `*/5 * * * *`; the five-minute trigger performs the rolling scoreboard, maintenance, analysis-preparation and bounded enrichment work. Neither Cron was changed or disabled.
+- Sofascore's official widget documentation says live widgets update as on-field actions change: https://corporate.sofascore.com/widgets. Its current App Store listing includes match statistics and event updates (version-history entry dated 2026-12-14): https://apps.apple.com/cg/app/sofascore-live-sports-scores/id1176147574. FotMob's public app listing advertises instant live-score alerts and detailed match stats; Google Play lists an app update on 2026-12-15: https://play.google.com/store/apps/details?id=com.mobilefootie.wc2010. These are product-behaviour references only, not a documented source API/redistribution contract.
+- No new provider or design was introduced. No code, D1 data, KV values, Cron schedule, Poisson model, or production resource was changed in this follow-up. The audit record itself is the only intended GitHub mutation.
+
+### Decision
+- The 24-hour cursor logic, five-minute trigger, Preview migration, verified team-link reconciliation, and backup manifest have concrete repository/Cloudflare evidence. However, a successful CI validation and Cloudflare preview deployment do not substitute for reachable Hosted Preview endpoint acceptance or a D1 restore drill.
+- The 149 TFF completed-match statistics remain unavailable in the currently permitted TFF fixture/score payload; the four ESPN completed-match statistics also remain missing. No statistics were fabricated and no source was changed.
+- Keep PR #80 draft, both Cron triggers, and the fast-analysis gate unchanged. Production release remains gated on reachable Preview end-to-end acceptance, a safe isolated D1 restore drill, a complete 24-hour repair cycle, and resolution of all 153 missing completed-match statistics under the existing source constraint.
