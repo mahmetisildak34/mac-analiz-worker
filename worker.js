@@ -1516,6 +1516,37 @@ async function prepareRollingAnalysis(env) {
 
 export default {
   async scheduled(event, env, ctx) {
+    if (event?.cron === bAdapter.DAILY_B_CRON_UTC) {
+      if (!(await bAdapter.isDataCenterEnabled(env))) {
+        console.log("B daily preparation disabled; existing archive and live path remains active");
+        return;
+      }
+      if (!env.DB) return;
+      const bLease = await acquireD1Lease(env, WORKER_B_LEASE_KEY);
+      if (!bLease.acquired) {
+        console.log("B daily preparation skipped; another scheduled job owns the D1 lease", bLease.reason);
+        return;
+      }
+      const preparationStartedAt = performance.now();
+      try {
+        const layer = bAdapter.createWorkerBLayer({ DB: env.DB, core: bCore, identityApi: bIdentity });
+        const result = await layer.prepareFromD1Upcoming();
+        console.log("B daily preparation completed", JSON.stringify({ noOp: !!result.noOp,
+          readyFixtures: result.readyFixtures || 0, changes: result.changes || null,
+          archiveFixtureCount: result.archiveFixtureCount ?? null, stagedFixtureCount: result.stagedFixtureCount ?? null,
+          elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)),
+          d1Metrics: result.d1Metrics || { statementCount: 0, rowsRead: 0, rowsWritten: 0, durationMs: 0 } }));
+      } catch (error) {
+        // B is optional: absent B schema, incomplete A snapshot, or a failed
+        // candidate must not alter the prior B generation or the 5-minute path.
+        console.log("B daily preparation skipped; existing data path remains active",
+          JSON.stringify({ error: String(error?.message || error).slice(0, 300),
+            elapsedMs: Number((performance.now() - preparationStartedAt).toFixed(3)) }));
+      } finally {
+        await releaseD1Lease(env, WORKER_B_LEASE_KEY, bLease.ownerToken);
+      }
+      return;
+    }
     if (event?.cron !== "*/5 * * * *") return;
     const scheduledAt = new Date(event?.scheduledTime ?? Date.now());
     const isDailySync = scheduledAt.getUTCHours() === 3 && scheduledAt.getUTCMinutes() === 0;
