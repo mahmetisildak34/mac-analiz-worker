@@ -241,3 +241,9 @@ All D1 statements in this run were SELECT-only; successful query metadata report
 ### Remaining gates
 - TFF league 204 still has 149/149 completed fixtures without statistics; the currently permitted TFF fixture/score feed has no match-level statistics. ESPN has 4 additional completed matches missing statistics. No provider was changed and no values were fabricated.
 - Full Hosted Preview HTTP acceptance and a real isolated D1 restore drill remain outstanding. Keep both production Cron triggers and the fast-analysis gate unchanged.
+
+
+### Follow-up CI result — 2026-12-28 23:03 Europe/Istanbul
+- GitHub Actions run 52375182857 for the safe-branch update completed the `validate` job successfully: Worker JavaScript syntax plus all 24 regression steps passed, including the cross-source matching and data-center release-gate checks. The deploy job was skipped; no production deployment occurred.
+- The Preview URL root was checked again through the public web inspection channel and returned an inaccessible/internal-error response. This remains a tooling/endpoint reachability limitation, not a successful Hosted Preview HTTP acceptance.
+- Worker safe branch now compares 19 commits ahead / 0 behind main; frontend safe branch remains identical to main. The completed-only v5 change is committed and CI-validated, but has not been deployed to the Preview Worker and the v5 KV checkpoint has not yet been observed running.
