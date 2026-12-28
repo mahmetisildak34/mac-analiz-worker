@@ -78,7 +78,7 @@ test("an opened gate reaches only the B read and keeps D1 failure on the existin
 test("both release defaults remain false and the five-minute cron is preserved", () => {
   assert.equal(wrangler.vars.MAM_DATA_CENTER_B_RELEASE_GATE, "false");
   assert.equal(wrangler.previews.vars.MAM_DATA_CENTER_B_RELEASE_GATE, "false");
-  assert.deepEqual(wrangler.triggers.crons, ["*/5 * * * *"]);
+  assert.deepEqual(wrangler.triggers.crons, ["*/5 * * * *", adapter.DAILY_B_CRON_UTC]);
   assert.ok(workerSource.includes('if (event?.cron !== "*/5 * * * *") return;'));
 });
 
@@ -95,15 +95,15 @@ test("three ticks refresh every ESPN competition across the Istanbul date bounda
   assert.ok(!ids.has("204")); // First League uses the separate official TFF refresh.
 });
 
-test("retired trigger cannot prepare even when both analysis gates are open", async () => {
-  let reads = 0;
+test("00:01 preparation fallback stays scheduled but fail-closed until Preview acceptance", async () => {
+  assert.ok(wrangler.triggers.crons.includes(adapter.DAILY_B_CRON_UTC));
+  assert.match(workerSource, /if \(event\?\.cron === bAdapter\.DAILY_B_CRON_UTC\)/);
   const tracker = guardedDb();
   await worker.scheduled({ cron: adapter.DAILY_B_CRON_UTC }, {
-    DB: tracker.DB, MAM_DATA_CENTER_B_RELEASE_GATE: "true",
-    MAM_KV: { async get() { reads++; return "on"; } }
-  });
-  assert.equal(reads, 0);
-  assert.equal(tracker.calls, 0);
+    DB: tracker.DB, MAM_DATA_CENTER_B_RELEASE_GATE: "false",
+    MAM_KV: { async get() { throw Error("closed release gate must not reach KV"); } }
+  }, {});
+  assert.equal(tracker.calls, 0, "the retained fallback remains disabled until both release gates are approved");
 });
 
 
