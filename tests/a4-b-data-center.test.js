@@ -605,3 +605,20 @@ test("live overlay preserves the B base, rejects stale/unverified updates, and n
     assert.equal(view.live.minute_label, "30");
   } finally { db.close(); }
 });
+
+test("numeric ESPN card IDs resolve unique prepared bundles and reject ambiguous IDs", async () => {
+  const { db, layer } = setup();
+  try {
+    seedAll(db);
+    const fixture = { ...fixtures()[0], providerFixtureId: "espn-eng.1-401878749" };
+    await layer.publish(input({ fixtures: [fixture] }));
+    const bundle = await layer.readFixtureBundle("espn:401878749");
+    const result = await loadPreparedAnalysis(async () => bundle, { provider: "espn", fixtureId: "401878749",
+      kickoff: fixture.kickoff, homeTeamId: "349", awayTeamId: "0" });
+    assert.equal(result.homeHistory.length, 10);
+    assert.equal(result.awayHistory.length, 10);
+    assert.equal((await layer.readFixtureBundle("espn:" + fixture.providerFixtureId)).fixture.providerFixtureId, fixture.providerFixtureId);
+    await layer.publish(input({ fixtures: [fixture, {...fixture, providerFixtureId: "espn-eng.2-401878749"}] }));
+    assert.equal(await layer.readFixtureBundle("espn:401878749"), null);
+  } finally { db.close(); }
+});

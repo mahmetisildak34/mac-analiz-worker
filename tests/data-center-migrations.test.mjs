@@ -15,7 +15,8 @@ const expectedFiles = [
   "0004_b_fixture_staging.sql",
   "0005_verified_history_statistics.sql",
   "0006_verified_history_halftime.sql",
-  "0007_worker_leases.sql"
+  "0007_worker_leases.sql",
+  "0009_verified_history_links.sql"
 ];
 
 function applyAll(db) {
