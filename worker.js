@@ -365,6 +365,9 @@ async function enrichExactCrossSourceMatches(env) {
   const lastSourceRow = scannedMissingRows.length ? null : sourceRows[sourceRows.length - 1];
   const sourceDone = sourceState.complete || sourceRows.length < 240;
   const missingDone = missingState.complete || scannedMissingRows.length < 120;
+  // Preserve the completion time while the scan is idle. Reset it only when
+  // a 24-hour rescan starts, then set a fresh timestamp when that rescan finishes.
+  const completedAtForNextScan = dailyRescanDue ? 0 : completedAt;
   const nextCursors = {
     source: { cursor: sourceRows.length ? {
       kickoff: sourceRows[sourceRows.length - 1].kickoff,
@@ -375,7 +378,7 @@ async function enrichExactCrossSourceMatches(env) {
       kickoff: scannedMissingRows[scannedMissingRows.length - 1].kickoff,
       fixtureId: scannedMissingRows[scannedMissingRows.length - 1].fixture_id
     } : missingCursor, complete: missingDone },
-    completedAt: sourceDone && missingDone ? Date.now() : 0
+    completedAt: sourceDone && missingDone ? (completedAtForNextScan || Date.now()) : 0
   };
   await env.MAM_KV.put(cursorKey, JSON.stringify(nextCursors));
   const report = {
